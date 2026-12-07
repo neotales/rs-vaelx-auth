@@ -36,7 +36,7 @@ vaelx-auth-core.workspace = true
 tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }
 url.workspace = true
 vaelx-auth = { workspace = true, features = ["password", "session", "apikeys"] }
-vaelx-auth-store-mssql = { path = ".", version = "0.0.0-alpha.0", features = ["password", "session"] }
+vaelx-auth-store-mssql = { path = ".", features = ["password", "session"] }
 
 [lints]
 workspace = true
