@@ -23,6 +23,10 @@ ignore = [
   # (behind postgres, mysql, and mariadb features in store adapters and laravel-auth);
   # delete when neotales-dbapi-tls migrates to rustls-pki-types::pem::PemObject.
   { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 is a transitive dependency of neotales-dbapi-tls 0.0.0-alpha.3 (postgres/mysql features); delete when neotales-dbapi-tls migrates to rustls-pki-types" },
+  # astral-tokio-tar 0.6.4 is pulled only by dev-dependency testcontainers 0.28.0
+  # in vaelx-auth-store-postgres (never shipped in library builds). Delete when
+  # testcontainers drops astral-tokio-tar.
+  { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar 0.6.4 is a dev-dependency-only transitive dep of testcontainers 0.28.0 in vaelx-auth-store-postgres; delete when testcontainers replaces astral-tokio-tar" },
 ]
 
 [licenses]
@@ -34,6 +38,7 @@ allow = [
   "BSD-3-Clause",
   "CDLA-Permissive-2.0",
   "ISC",
+  "MPL-2.0",
   "Unicode-3.0",
   "Zlib",
 ]

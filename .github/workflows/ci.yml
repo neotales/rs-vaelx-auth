@@ -41,25 +41,53 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
+        if: matrix.os != 'windows-latest'
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Clippy (Windows without OpenSSL passkey feature)
+        if: matrix.os == 'windows-latest'
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p vaelx-auth --all-targets --features password,session,mfa,apikeys,email-signin,social,oidc -- -D warnings
+          cargo clippy -p vaelx-laravel-auth --all-targets --features sqlite,postgres,mysql,mssql,password,session,apikeys,mfa,email-signin,social -- -D warnings
 
       - name: Test (Linux with Docker)
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --workspace --all-targets --all-features
 
-      - name: Test (non-Docker platforms)
-        if: matrix.os != 'ubuntu-latest'
+      - name: Test (macOS)
+        if: matrix.os == 'macos-latest'
         run: |
           cargo test --workspace --exclude vaelx-auth-store-postgres --all-targets --all-features
           cargo test -p vaelx-auth-store-postgres --lib --all-features
 
+      - name: Test (Windows without OpenSSL passkey feature)
+        if: matrix.os == 'windows-latest'
+        run: |
+          cargo test --workspace --exclude vaelx-auth-store-postgres --all-targets
+          cargo test -p vaelx-auth --all-targets --features password,session,mfa,apikeys,email-signin,social,oidc
+          cargo test -p vaelx-laravel-auth --all-targets --features sqlite,postgres,mysql,mssql,password,session,apikeys,mfa,email-signin,social
+          cargo test -p vaelx-auth-store-postgres --lib --all-features
+
       - name: Doc tests
+        if: matrix.os != 'windows-latest'
         run: cargo test --workspace --doc --all-features
 
+      - name: Doc tests (Windows)
+        if: matrix.os == 'windows-latest'
+        run: cargo test --workspace --doc
+
       - name: Documentation
+        if: matrix.os != 'windows-latest'
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --all-features --no-deps
+
+      - name: Documentation (Windows)
+        if: matrix.os == 'windows-latest'
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
 
   msrv:
     name: msrv

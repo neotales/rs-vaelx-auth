@@ -76,4 +76,4 @@ jobs:
       # `cargo audit` reads no config file. The reason and delete condition live
       # in `deny.toml`; keep this `--ignore` list synchronized with `deny.toml`.
       - name: Check the lockfile against the advisory database
-        run: cargo audit --ignore RUSTSEC-2025-0134
+        run: cargo audit --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0440
