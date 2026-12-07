@@ -5,6 +5,7 @@
 pub mod extensions;
 pub mod privacy;
 
+pub use extensions::{AuditHook, AuditHookEvent, AuditHookMode, AuditTraceContext, NoopAuditHook};
 pub use time::OffsetDateTime as Timestamp;
 pub use uuid::Uuid as Id;
 

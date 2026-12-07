@@ -93,23 +93,49 @@ pub fn redact_email(email: &str) -> String {
     let Some((local, domain)) = trimmed.split_once('@') else {
         return "[redacted]".to_owned();
     };
-    let chars: Vec<char> = local.chars().collect();
+    let masked_local = mask_name_token(local);
+    format!("{masked_local}@{domain}")
+}
+
+/// Mask a username, handle, or display name for audit logs while preserving leading characters.
+///
+/// - Strings containing `@` are masked with [`redact_email`].
+/// - Non-email names mask each whitespace-separated token keeping 0–2 leading characters.
+/// - Already-masked tokens containing `*` are preserved idempotently.
+#[must_use]
+pub fn redact_user_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains('@') {
+        return redact_email(trimmed);
+    }
+    trimmed
+        .split_whitespace()
+        .map(mask_name_token)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn mask_name_token(token: &str) -> String {
+    if token.contains('*') {
+        return token.to_owned();
+    }
+    let chars: Vec<char> = token.chars().collect();
     let visible = match chars.len() {
-        0 => return format!("*@{domain}"),
-        1 => 0,
+        0 | 1 => 0,
         2 | 3 => 1,
         _ => 2,
     };
-    let mut out = String::with_capacity(trimmed.len());
+    let mut out = String::with_capacity(token.len().max(1));
     for &ch in &chars[..visible] {
         out.push(ch);
     }
-    let masked_count = (chars.len() - visible).max(1);
+    let masked_count = (chars.len().saturating_sub(visible)).max(1);
     for _ in 0..masked_count {
         out.push('*');
     }
-    out.push('@');
-    out.push_str(domain);
     out
 }
 
@@ -174,6 +200,17 @@ mod tests {
         assert_eq!(redact_email("ab@example.org"), "a*@example.org");
         assert_eq!(redact_email("a@example.org"), "*@example.org");
         assert_eq!(redact_email("not-an-email"), "[redacted]");
+        assert_eq!(
+            redact_user_name("wfischer@domain.com"),
+            "wf******@domain.com"
+        );
+        assert_eq!(redact_user_name("wfischer"), "wf******");
+        assert_eq!(redact_user_name("alice smith"), "al*** sm***");
+        assert_eq!(redact_user_name("bob"), "b**");
+        assert_eq!(
+            redact_user_name("wf******@domain.com"),
+            "wf******@domain.com"
+        );
     }
 
     #[test]

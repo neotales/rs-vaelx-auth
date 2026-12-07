@@ -32,14 +32,14 @@ subtle = { version = "2", optional = true }
 # `danger-allow-state-serialisation` is required: the ceremony state is persisted as JSON
 # between the begin and finish requests. The feature name is the crate's, not a local choice.
 webauthn-rs = { version = "=0.5.5", optional = true, features = ["danger-allow-state-serialisation"] }
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 url = { workspace = true, optional = true }
 
 [features]
 default = ["password", "session"]
 password = ["dep:argon2", "dep:bcrypt", "vaelx-auth-core/password"]
 session = ["vaelx-auth-core/session"]
-passkey = ["session", "dep:webauthn-rs", "dep:serde_json", "dep:url"]
+passkey = ["session", "dep:webauthn-rs", "dep:url"]
 mfa = ["dep:aes-gcm", "dep:hmac", "dep:sha1", "dep:subtle"]
 apikeys = []
 email-signin = ["session"]

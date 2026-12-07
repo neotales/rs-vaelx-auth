@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use vaelx_auth::{Policy, Secret};
-use vaelx_auth_core::{AuthModules, AuthStore, Id};
+use vaelx_auth_core::{AuditHook, AuditHookMode, AuthModules, AuthStore, Id};
 use vaelx_laravel_dbapi::DEFAULT_MIGRATION_LEDGER;
 use zeroize::Zeroizing;
 
@@ -134,6 +134,9 @@ pub struct VaelAuthConfig {
     pub(crate) origins: Option<Vec<String>>,
     pub(crate) csrf: CsrfPolicy,
     pub(crate) auditing: bool,
+    pub(crate) audit_hook: Option<Arc<dyn AuditHook>>,
+    pub(crate) audit_hook_mode: AuditHookMode,
+    pub(crate) audit_node: Option<String>,
     pub(crate) roles: bool,
     pub(crate) groups: Option<bool>,
     pub(crate) modules_override: Option<AuthModules>,
@@ -165,6 +168,9 @@ impl fmt::Debug for VaelAuthConfig {
             .field("origins", &self.origins)
             .field("csrf", &self.csrf)
             .field("auditing", &self.auditing)
+            .field("has_audit_hook", &self.audit_hook.is_some())
+            .field("audit_hook_mode", &self.audit_hook_mode)
+            .field("audit_node", &self.audit_node)
             .field("roles", &self.roles)
             .field("groups", &self.groups)
             .field("modules_override", &self.modules_override)
@@ -200,6 +206,9 @@ impl VaelAuthConfig {
             origins: None,
             csrf: CsrfPolicy::DoubleSubmit,
             auditing: false,
+            audit_hook: None,
+            audit_hook_mode: AuditHookMode::BestEffort,
+            audit_node: None,
             roles: false,
             groups: None,
             modules_override: None,
@@ -473,6 +482,30 @@ impl VaelAuthConfig {
     #[must_use]
     pub const fn auditing(mut self, enabled: bool) -> Self {
         self.auditing = enabled;
+        self
+    }
+
+    /// Attaches an external [`AuditHook`] invoked on audited auth transitions and denials.
+    #[must_use]
+    pub fn audit_hook(mut self, hook: Arc<dyn AuditHook>) -> Self {
+        self.audit_hook = Some(hook);
+        self
+    }
+
+    /// Configures strict vs best-effort delivery semantics for [`Self::audit_hook`].
+    #[must_use]
+    pub const fn audit_hook_mode(mut self, mode: AuditHookMode) -> Self {
+        self.audit_hook_mode = mode;
+        self
+    }
+
+    /// Sets the execution node hostname attached to external [`vaelx_auth_core::AuditHookEvent::node`].
+    #[must_use]
+    pub fn audit_node(mut self, node: impl Into<String>) -> Self {
+        let trimmed = node.into().trim().to_owned();
+        if !trimmed.is_empty() {
+            self.audit_node = Some(trimmed);
+        }
         self
     }
 

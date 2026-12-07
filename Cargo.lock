@@ -5142,6 +5142,7 @@ name = "vaelx-auth-core"
 version = "0.0.0-alpha.0"
 dependencies = [
  "async-trait",
+ "serde_json",
  "time",
  "uuid",
 ]

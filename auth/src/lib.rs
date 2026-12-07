@@ -34,6 +34,7 @@ pub mod mfa;
 mod passkey;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::sync::Arc;
 use time::Duration;
 #[cfg(feature = "password")]
 use vaelx_auth_core::PasswordCredential;
@@ -41,21 +42,22 @@ use vaelx_auth_core::PasswordCredential;
 use vaelx_auth_core::Session;
 #[cfg(any(feature = "password", feature = "apikeys"))]
 use vaelx_auth_core::User;
+use vaelx_auth_core::privacy::redact_user_name;
 #[cfg(feature = "apikeys")]
 use vaelx_auth_core::{ApiKey, ApiKeySummary};
 use vaelx_auth_core::{
     AuditEvent, AuthError, AuthStore, EffectiveAccess, GroupRecord, Id, Invitation, Membership,
     MembershipStatus, OneTime, PermissionRecord, Purpose, RoleRecord, Timestamp,
 };
+pub use vaelx_auth_core::{
+    AuditHook, AuditHookEvent, AuditHookMode, AuditTraceContext, NoopAuditHook,
+};
 use zeroize::Zeroizing;
 
 #[cfg(feature = "session")]
 use std::{
     collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
 
@@ -502,6 +504,9 @@ pub struct Auth<'a, S> {
     key: Zeroizing<[u8; 32]>,
     policy: Policy,
     audit: bool,
+    audit_hook: Option<Arc<dyn AuditHook>>,
+    audit_hook_mode: AuditHookMode,
+    audit_node: Option<String>,
     #[cfg(feature = "session")]
     cache: Option<Arc<SessionCache>>,
 }
@@ -510,6 +515,9 @@ impl<S> std::fmt::Debug for Auth<'_, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Auth")
             .field("audit", &self.audit)
+            .field("has_audit_hook", &self.audit_hook.is_some())
+            .field("audit_hook_mode", &self.audit_hook_mode)
+            .field("audit_node", &self.audit_node)
             .finish_non_exhaustive()
     }
 }
@@ -523,17 +531,30 @@ impl<S> Clone for Auth<'_, S> {
             key: self.key.clone(),
             policy: self.policy,
             audit: self.audit,
+            audit_hook: self.audit_hook.clone(),
+            audit_hook_mode: self.audit_hook_mode,
+            audit_node: self.audit_node.clone(),
             #[cfg(feature = "session")]
             cache: self.cache.clone(),
         }
     }
 }
 
-/// Request metadata for one call's audit row.
-#[derive(Clone, Copy, Default)]
-struct Meta<'m> {
+/// Request metadata and external audit context for one call.
+#[derive(Clone, Default)]
+pub(crate) struct Meta<'m> {
     ip: Option<&'m str>,
     user_agent: Option<&'m str>,
+    user_name: Option<String>,
+    node: Option<&'m str>,
+    trace: Option<&'m AuditTraceContext>,
+    metadata: Option<&'m serde_json::Map<String, serde_json::Value>>,
+    dimensions: Option<&'m serde_json::Map<String, serde_json::Value>>,
+}
+
+pub(crate) struct PreparedAudit {
+    pub(crate) row: Option<AuditEvent>,
+    pub(crate) hook: Option<Box<AuditHookEvent>>,
 }
 
 impl<'a, S: AuthStore> Auth<'a, S> {
@@ -623,6 +644,9 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             key: Zeroizing::new(digest_key),
             policy,
             audit: false,
+            audit_hook: None,
+            audit_hook_mode: AuditHookMode::BestEffort,
+            audit_node: None,
             #[cfg(feature = "session")]
             cache: None,
         }
@@ -650,17 +674,48 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         self
     }
 
+    /// Attach an external [`AuditHook`] invoked for every audited auth transition or denial,
+    /// independently of whether local transactional SQL auditing ([`Auth::auditing`]) is on.
+    #[must_use]
+    pub fn audit_hook(mut self, hook: Arc<dyn AuditHook>) -> Self {
+        self.audit_hook = Some(hook);
+        self
+    }
+
+    /// Configure whether failures returned by [`Auth::audit_hook`] fail the operation (`Strict`)
+    /// or are ignored (`BestEffort`, the default).
+    #[must_use]
+    pub fn audit_hook_mode(mut self, mode: AuditHookMode) -> Self {
+        self.audit_hook_mode = mode;
+        self
+    }
+
+    /// Set the default execution node hostname attached to [`AuditHookEvent::node`].
+    #[must_use]
+    pub fn audit_node(mut self, node: impl Into<String>) -> Self {
+        let trimmed = node.into().trim().to_owned();
+        if !trimmed.is_empty() {
+            self.audit_node = Some(trimmed);
+        }
+        self
+    }
+
     /// Start a per-call carrier for request metadata.
     ///
     /// [`Auth`] stays shared and free of request state, so this returns a clone that
-    /// adds an optional client IP and user agent to the audit row of the workflows it
-    /// runs. A call made on `Auth` directly writes those columns null.
+    /// adds optional client IP, user agent, masked username, traceparent, node, metadata,
+    /// and dimensions to the audit row/hook of the workflows it runs.
     #[must_use]
     pub fn call(&self) -> Call<'a, S> {
         Call {
             auth: self.clone(),
             ip: None,
             user_agent: None,
+            user_name: None,
+            node: None,
+            trace: None,
+            metadata: serde_json::Map::new(),
+            dimensions: serde_json::Map::new(),
         }
     }
 
@@ -672,56 +727,113 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         versioned(self.keyed(domain, value))
     }
 
-    /// Build the audit row for a mutation, or `None` when audit is off.
-    ///
-    /// The returned event is handed to the store method that writes the mutation, so
-    /// the row and the mutation commit in one transaction. A workflow that only
-    /// refuses a request writes no mutation and uses [`Self::record`] instead.
-    fn audit_event(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_audit(
         &self,
-        meta: Option<Meta<'_>>,
+        meta: Option<&Meta<'_>>,
         tenant: Option<Id>,
         actor: Option<Id>,
+        user_name_hint: Option<&str>,
         action: &str,
         outcome: &str,
-    ) -> Option<AuditEvent> {
-        if !self.audit {
-            return None;
-        }
-        let mut fields = Vec::new();
-        if let Some(meta) = meta {
-            if let Some(ip) = meta.ip {
-                fields.push(("ip".to_owned(), clip(ip, 64)));
+        now: Timestamp,
+    ) -> PreparedAudit {
+        let id = Id::now_v7();
+        let row = if self.audit {
+            let mut fields = Vec::new();
+            if let Some(meta) = meta {
+                if let Some(ip) = meta.ip {
+                    fields.push(("ip".to_owned(), clip(ip, 64)));
+                }
+                if let Some(user_agent) = meta.user_agent {
+                    fields.push(("user_agent".to_owned(), clip(user_agent, 512)));
+                }
             }
-            if let Some(user_agent) = meta.user_agent {
-                fields.push(("user_agent".to_owned(), clip(user_agent, 512)));
-            }
-        }
-        Some(AuditEvent {
-            id: Id::now_v7(),
-            tenant_id: tenant,
-            actor_id: actor,
-            action: action.to_owned(),
-            outcome: outcome.to_owned(),
-            fields,
-        })
+            Some(AuditEvent {
+                id,
+                tenant_id: tenant,
+                actor_id: actor,
+                action: action.to_owned(),
+                outcome: outcome.to_owned(),
+                fields,
+            })
+        } else {
+            None
+        };
+
+        let hook = if self.audit_hook.is_some() {
+            let user_name = meta
+                .and_then(|m| m.user_name.clone())
+                .or_else(|| user_name_hint.map(redact_user_name))
+                .filter(|s| !s.is_empty());
+            let ip = meta.and_then(|m| m.ip).map(|s| clip(s, 128));
+            let user_agent = meta.and_then(|m| m.user_agent).map(|s| clip(s, 512));
+            let node = meta
+                .and_then(|m| m.node.map(ToOwned::to_owned))
+                .or_else(|| self.audit_node.clone());
+            let trace = meta.and_then(|m| m.trace.cloned()).unwrap_or_default();
+            let metadata = meta
+                .and_then(|m| m.metadata.cloned())
+                .map_or_else(|| serde_json::json!({}), serde_json::Value::Object);
+            let dimensions = meta
+                .and_then(|m| m.dimensions.cloned())
+                .map_or_else(|| serde_json::json!({}), serde_json::Value::Object);
+            Some(Box::new(AuditHookEvent {
+                id,
+                name: action.to_owned(),
+                outcome: outcome.to_owned(),
+                timestamp: now,
+                tenant_id: tenant,
+                user_id: actor,
+                user_name,
+                ip,
+                user_agent,
+                node,
+                trace,
+                metadata,
+                dimensions,
+            }))
+        } else {
+            None
+        };
+
+        PreparedAudit { row, hook }
     }
 
-    /// Append one audit row for a denial that writes no mutation, unless audit is off.
-    /// A failed insert is the call's error.
-    async fn record(
+    pub(crate) async fn dispatch_hook(
         &self,
-        meta: Option<Meta<'_>>,
+        hook_event: Option<Box<AuditHookEvent>>,
+    ) -> Result<(), AuthError> {
+        let (Some(hook), Some(event)) = (&self.audit_hook, hook_event) else {
+            return Ok(());
+        };
+        match hook.on_audit(&event).await {
+            Ok(()) => Ok(()),
+            Err(err) => match self.audit_hook_mode {
+                AuditHookMode::BestEffort => Ok(()),
+                AuditHookMode::Strict => Err(err),
+            },
+        }
+    }
+
+    /// Append one audit row/hook for a denial that writes no mutation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_with_user(
+        &self,
+        meta: Option<&Meta<'_>>,
         tenant: Option<Id>,
         actor: Option<Id>,
+        user_name_hint: Option<&str>,
         action: &str,
         outcome: &str,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let Some(event) = self.audit_event(meta, tenant, actor, action, outcome) else {
-            return Ok(());
-        };
-        self.store.insert_audit(&event, now).await
+        let prepared =
+            self.prepare_audit(meta, tenant, actor, user_name_hint, action, outcome, now);
+        if let Some(ref row) = prepared.row {
+            self.store.insert_audit(row, now).await?;
+        }
+        self.dispatch_hook(prepared.hook).await
     }
 
     /// Keyed digest of a session token, in the two forms a caller stores.
@@ -796,10 +908,19 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             tenant_id: tenant,
             email,
         };
-        let audit = self.audit_event(meta, Some(tenant), Some(user.id), ACTION_USER_CREATED, "ok");
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(tenant),
+            Some(user.id),
+            Some(&user.email),
+            ACTION_USER_CREATED,
+            "ok",
+            now,
+        );
         self.store
-            .create_user(&user, password_hash, audit, now)
+            .create_user(&user, password_hash, prepared.row, now)
             .await?;
+        self.dispatch_hook(prepared.hook).await?;
         Ok(user)
     }
 
@@ -842,10 +963,11 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         {
             Ok(user) => user,
             Err(AuthError::Unauthorized) => {
-                self.record(
-                    meta,
+                self.record_with_user(
+                    meta.as_ref(),
                     Some(tenant),
                     None,
+                    Some(email),
                     ACTION_SESSION_DENIED,
                     "denied",
                     now,
@@ -857,10 +979,11 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         };
         let credential = self.store.password(user.id).await?;
         if credential.locked_until.is_some_and(|until| until > now) {
-            self.record(
-                meta,
+            self.record_with_user(
+                meta.as_ref(),
                 Some(tenant),
                 Some(user.id),
+                Some(&user.email),
                 ACTION_SESSION_DENIED,
                 "denied",
                 now,
@@ -950,22 +1073,25 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         let replacement_hash = match outcome {
             SignInOutcome::Verified { replacement_hash } => replacement_hash,
             SignInOutcome::Failed => {
-                let audit = self.audit_event(
-                    meta,
+                let prepared = self.prepare_audit(
+                    meta.as_ref(),
                     Some(tenant),
                     Some(user.id),
+                    Some(&user.email),
                     ACTION_SESSION_DENIED,
                     "denied",
+                    now,
                 );
                 self.store
                     .record_failure(
                         user.id,
-                        audit,
+                        prepared.row,
                         now,
                         now + self.policy.lockout,
                         self.policy.failure_limit,
                     )
                     .await?;
+                self.dispatch_hook(prepared.hook).await?;
                 return Err(AuthError::Unauthorized);
             }
         };
@@ -997,21 +1123,25 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             token_digest: versioned(keyed),
             expires_at: now + self.policy.session_ttl,
         };
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(tenant),
+            Some(user.id),
+            Some(&user.email),
+            ACTION_SESSION_ISSUED,
+            "ok",
+            now,
+        );
         self.store
             .complete_login(
                 &session,
                 &credential.password_hash,
                 replacement_hash,
-                self.audit_event(
-                    meta,
-                    Some(tenant),
-                    Some(user.id),
-                    ACTION_SESSION_ISSUED,
-                    "ok",
-                ),
+                prepared.row,
                 now,
             )
             .await?;
+        self.dispatch_hook(prepared.hook).await?;
         let issued = IssuedSession { token, digest_hex };
         #[cfg(feature = "mfa")]
         {
@@ -1118,16 +1248,19 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             token_digest: versioned(keyed),
             expires_at: now + self.policy.session_ttl,
         };
-        let audit = self.audit_event(
+        let prepared = self.prepare_audit(
             None,
             Some(tenant),
             Some(user_id),
+            None,
             ACTION_SESSION_ISSUED,
             "ok",
+            now,
         );
         self.store
-            .create_direct_session(&session, audit, now)
+            .create_direct_session(&session, prepared.row, now)
             .await?;
+        self.dispatch_hook(prepared.hook).await?;
         Ok(IssuedSession { token, digest_hex })
     }
 
@@ -1182,21 +1315,20 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             let proposed = now + self.policy.session_ttl;
             let expires_at = hard_deadline.map_or(proposed, |deadline| proposed.min(deadline));
             if expires_at > session.expires_at {
+                let prepared = self.prepare_audit(
+                    None,
+                    Some(session.tenant_id),
+                    Some(session.user_id),
+                    None,
+                    ACTION_SESSION_EXTENDED,
+                    "ok",
+                    now,
+                );
                 self.store
-                    .extend_session(
-                        &digest,
-                        expires_at,
-                        self.audit_event(
-                            None,
-                            Some(session.tenant_id),
-                            Some(session.user_id),
-                            ACTION_SESSION_EXTENDED,
-                            "ok",
-                        ),
-                        now,
-                    )
+                    .extend_session(&digest, expires_at, prepared.row, now)
                     .await
                     .map_err(hide_missing)?;
+                self.dispatch_hook(prepared.hook).await?;
                 session.expires_at = expires_at;
                 extended = true;
             }
@@ -1245,19 +1377,24 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             cache.clear();
         }
         let digest = self.digest("session", token);
-        let session = if self.audit {
+        let session = if self.audit || self.audit_hook.is_some() {
             self.store.find_session(&digest, now).await.ok()
         } else {
             None
         };
-        let audit = self.audit_event(
-            meta,
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
             session.as_ref().map(|session| session.tenant_id),
             session.as_ref().map(|session| session.user_id),
+            None,
             ACTION_SESSION_REVOKED,
             "ok",
+            now,
         );
-        self.store.revoke_session(&digest, audit, now).await
+        self.store
+            .revoke_session(&digest, prepared.row, now)
+            .await?;
+        self.dispatch_hook(prepared.hook).await
     }
 
     /// List the caller's live sessions, marking the one that presented the request.
@@ -1334,9 +1471,19 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         if let Some(cache) = cache.as_mut() {
             cache.clear();
         }
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(current.tenant_id),
+            Some(current.user_id),
+            None,
+            ACTION_SESSION_REVOKED,
+            "ok",
+            now,
+        );
         self.store
-            .revoke_session_by_id(current.user_id, id, self.revoke_audit(meta, current), now)
-            .await
+            .revoke_session_by_id(current.user_id, id, prepared.row, now)
+            .await?;
+        self.dispatch_hook(prepared.hook).await
     }
 
     /// Revoke every other live session of the caller, keeping `current`.
@@ -1375,14 +1522,19 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         if let Some(cache) = cache.as_mut() {
             cache.clear();
         }
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(current.tenant_id),
+            Some(current.user_id),
+            None,
+            ACTION_SESSION_REVOKED,
+            "ok",
+            now,
+        );
         self.store
-            .revoke_sessions(
-                current.user_id,
-                Some(current.id),
-                self.revoke_audit(meta, current),
-                now,
-            )
-            .await
+            .revoke_sessions(current.user_id, Some(current.id), prepared.row, now)
+            .await?;
+        self.dispatch_hook(prepared.hook).await
     }
 
     /// Revoke every live session of the caller, including `current`.
@@ -1420,21 +1572,19 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         if let Some(cache) = cache.as_mut() {
             cache.clear();
         }
-        self.store
-            .revoke_sessions(current.user_id, None, self.revoke_audit(meta, current), now)
-            .await
-    }
-
-    /// The audit row a revoke writes, in the revoking session's tenant and account.
-    #[cfg(feature = "session")]
-    fn revoke_audit(&self, meta: Option<Meta<'_>>, current: &Session) -> Option<AuditEvent> {
-        self.audit_event(
-            meta,
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
             Some(current.tenant_id),
             Some(current.user_id),
+            None,
             ACTION_SESSION_REVOKED,
             "ok",
-        )
+            now,
+        );
+        self.store
+            .revoke_sessions(current.user_id, None, prepared.row, now)
+            .await?;
+        self.dispatch_hook(prepared.hook).await
     }
 
     /// Load the stored password credential of an account.
@@ -1499,22 +1649,26 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         if let Some(cache) = cache.as_mut() {
             cache.clear();
         }
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(current.tenant_id),
+            Some(current.user_id),
+            None,
+            ACTION_PASSWORD_CHANGED,
+            "ok",
+            now,
+        );
         self.store
             .change_password(
                 current.user_id,
                 current.id,
                 expected_hash,
                 new_hash,
-                self.audit_event(
-                    meta,
-                    Some(current.tenant_id),
-                    Some(current.user_id),
-                    ACTION_PASSWORD_CHANGED,
-                    "ok",
-                ),
+                prepared.row,
                 now,
             )
-            .await
+            .await?;
+        self.dispatch_hook(prepared.hook).await
     }
 
     /// Replace the signed-in caller's email address and clear its verification.
@@ -1549,21 +1703,25 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<(), AuthError> {
         let email = normalized_email(email)?;
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(current.tenant_id),
+            Some(current.user_id),
+            Some(&email),
+            ACTION_EMAIL_CHANGED,
+            "ok",
+            now,
+        );
         self.store
             .change_email(
                 current.user_id,
                 current.tenant_id,
                 &email,
-                self.audit_event(
-                    meta,
-                    Some(current.tenant_id),
-                    Some(current.user_id),
-                    ACTION_EMAIL_CHANGED,
-                    "ok",
-                ),
+                prepared.row,
                 now,
             )
-            .await
+            .await?;
+        self.dispatch_hook(prepared.hook).await
     }
 
     /// Delete the signed-in caller's account.
@@ -1599,19 +1757,19 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         if let Some(cache) = cache.as_mut() {
             cache.clear();
         }
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(current.tenant_id),
+            Some(current.user_id),
+            None,
+            ACTION_USER_DELETED,
+            "ok",
+            now,
+        );
         self.store
-            .delete_user(
-                current.user_id,
-                self.audit_event(
-                    meta,
-                    Some(current.tenant_id),
-                    Some(current.user_id),
-                    ACTION_USER_DELETED,
-                    "ok",
-                ),
-                now,
-            )
-            .await
+            .delete_user(current.user_id, prepared.row, now)
+            .await?;
+        self.dispatch_hook(prepared.hook).await
     }
 
     /// Issue a purpose-bound proof for a known account, for [`Policy::proof_ttl`].
@@ -1646,6 +1804,15 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         let user = self.store.find_user(tenant, &email).await?;
         let token = random_secret()?;
         let token_digest = versioned(self.proof_digest(purpose, token.expose()).0);
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(tenant),
+            Some(user.id),
+            Some(&user.email),
+            ACTION_PROOF_ISSUED,
+            "ok",
+            now,
+        );
         self.store
             .create_one_time(
                 &OneTime {
@@ -1655,10 +1822,11 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                     token_digest,
                     expires_at: now + self.policy.proof_ttl,
                 },
-                self.audit_event(meta, Some(tenant), Some(user.id), ACTION_PROOF_ISSUED, "ok"),
+                prepared.row,
                 now,
             )
             .await?;
+        self.dispatch_hook(prepared.hook).await?;
         Ok(token)
     }
 
@@ -1707,22 +1875,38 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             cache.clear();
         }
         let token_digest = versioned(self.proof_digest(Purpose::ResetPassword, token).0);
-        let audit = self.audit_event(meta, None, None, ACTION_PASSWORD_RESET, "ok");
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            None,
+            None,
+            None,
+            ACTION_PASSWORD_RESET,
+            "ok",
+            now,
+        );
         match self
             .store
             .consume_one_time(
                 Purpose::ResetPassword,
                 &token_digest,
                 Some(password_hash),
-                audit,
+                prepared.row,
                 now,
             )
             .await
         {
-            Ok(_user) => Ok(()),
+            Ok(_user) => self.dispatch_hook(prepared.hook).await,
             Err(AuthError::Unauthorized) => {
-                self.record(meta, None, None, ACTION_PASSWORD_RESET, "denied", now)
-                    .await?;
+                self.record_with_user(
+                    meta.as_ref(),
+                    None,
+                    None,
+                    None,
+                    ACTION_PASSWORD_RESET,
+                    "denied",
+                    now,
+                )
+                .await?;
                 Err(AuthError::Unauthorized)
             }
             Err(error) => Err(error),
@@ -1749,16 +1933,35 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<Id, AuthError> {
         let token_digest = versioned(self.proof_digest(Purpose::VerifyEmail, token).0);
-        let audit = self.audit_event(meta, None, None, ACTION_EMAIL_VERIFIED, "ok");
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            None,
+            None,
+            None,
+            ACTION_EMAIL_VERIFIED,
+            "ok",
+            now,
+        );
         match self
             .store
-            .consume_one_time(Purpose::VerifyEmail, &token_digest, None, audit, now)
+            .consume_one_time(Purpose::VerifyEmail, &token_digest, None, prepared.row, now)
             .await
         {
-            Ok(user) => Ok(user),
+            Ok(user) => {
+                self.dispatch_hook(prepared.hook).await?;
+                Ok(user)
+            }
             Err(AuthError::Unauthorized) => {
-                self.record(meta, None, None, ACTION_EMAIL_VERIFIED, "denied", now)
-                    .await?;
+                self.record_with_user(
+                    meta.as_ref(),
+                    None,
+                    None,
+                    None,
+                    ACTION_EMAIL_VERIFIED,
+                    "denied",
+                    now,
+                )
+                .await?;
                 Err(AuthError::Unauthorized)
             }
             Err(error) => Err(error),
@@ -1818,6 +2021,15 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         let proof_digest = versioned(self.proof_digest(Purpose::EmailOtp, token).0);
         let token = random_secret()?;
         let (keyed, digest_hex) = self.session_digest(token.expose());
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            None,
+            None,
+            None,
+            ACTION_SESSION_ISSUED,
+            "ok",
+            now,
+        );
         match self
             .store
             .complete_email_sign_in(
@@ -1825,15 +2037,26 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                 Id::now_v7(),
                 &versioned(keyed),
                 now + self.policy.session_ttl,
-                self.audit_event(meta, None, None, ACTION_SESSION_ISSUED, "ok"),
+                prepared.row,
                 now,
             )
             .await
         {
-            Ok(_session) => Ok(IssuedSession { token, digest_hex }),
+            Ok(_session) => {
+                self.dispatch_hook(prepared.hook).await?;
+                Ok(IssuedSession { token, digest_hex })
+            }
             Err(AuthError::Unauthorized) => {
-                self.record(meta, None, None, ACTION_SESSION_DENIED, "denied", now)
-                    .await?;
+                self.record_with_user(
+                    meta.as_ref(),
+                    None,
+                    None,
+                    None,
+                    ACTION_SESSION_DENIED,
+                    "denied",
+                    now,
+                )
+                .await?;
                 Err(AuthError::Unauthorized)
             }
             Err(error) => Err(error),
@@ -1973,6 +2196,15 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         let state_digest = self.digest("social_state", state);
         let token = random_secret()?;
         let (keyed, digest_hex) = self.session_digest(token.expose());
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(tenant),
+            None,
+            Some(&email),
+            ACTION_SESSION_ISSUED,
+            "ok",
+            now,
+        );
         match self
             .store
             .complete_social_sign_in(
@@ -1985,17 +2217,21 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                 Id::now_v7(),
                 &versioned(keyed),
                 now + self.policy.session_ttl,
-                self.audit_event(meta, Some(tenant), None, ACTION_SESSION_ISSUED, "ok"),
+                prepared.row,
                 now,
             )
             .await
         {
-            Ok(_session) => Ok(IssuedSession { token, digest_hex }),
+            Ok(_session) => {
+                self.dispatch_hook(prepared.hook).await?;
+                Ok(IssuedSession { token, digest_hex })
+            }
             Err(AuthError::Unauthorized) => {
-                self.record(
-                    meta,
+                self.record_with_user(
+                    meta.as_ref(),
                     Some(tenant),
                     None,
+                    Some(&email),
                     ACTION_SESSION_DENIED,
                     "denied",
                     now,
@@ -2004,10 +2240,11 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                 Err(AuthError::Unauthorized)
             }
             Err(AuthError::Conflict) => {
-                self.record(
-                    meta,
+                self.record_with_user(
+                    meta.as_ref(),
                     Some(tenant),
                     None,
+                    Some(&email),
                     ACTION_SESSION_DENIED,
                     "denied",
                     now,
@@ -2070,13 +2307,19 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             user_id: user,
             status,
         };
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(tenant),
+            None,
+            None,
+            ACTION_MEMBERSHIP_CREATED,
+            "ok",
+            now,
+        );
         self.store
-            .create_membership(
-                &membership,
-                self.audit_event(meta, Some(tenant), None, ACTION_MEMBERSHIP_CREATED, "ok"),
-                now,
-            )
+            .create_membership(&membership, prepared.row, now)
             .await?;
+        self.dispatch_hook(prepared.hook).await?;
         Ok(membership)
     }
 
@@ -2113,14 +2356,21 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         status: MembershipStatus,
         now: Timestamp,
     ) -> Result<Membership, AuthError> {
-        self.store
-            .set_membership_status(
-                membership,
-                status,
-                self.audit_event(meta, None, None, ACTION_MEMBERSHIP_UPDATED, "ok"),
-                now,
-            )
-            .await
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            None,
+            None,
+            None,
+            ACTION_MEMBERSHIP_UPDATED,
+            "ok",
+            now,
+        );
+        let updated = self
+            .store
+            .set_membership_status(membership, status, prepared.row, now)
+            .await?;
+        self.dispatch_hook(prepared.hook).await?;
+        Ok(updated)
     }
 
     /// Store a permission under a name the caller supplies.
@@ -2255,14 +2505,21 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         role: Id,
         now: Timestamp,
     ) -> Result<Membership, AuthError> {
-        self.store
-            .assign_role(
-                membership,
-                role,
-                self.audit_event(meta, None, None, ACTION_MEMBERSHIP_UPDATED, "ok"),
-                now,
-            )
-            .await
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            None,
+            None,
+            None,
+            ACTION_MEMBERSHIP_UPDATED,
+            "ok",
+            now,
+        );
+        let updated = self
+            .store
+            .assign_role(membership, role, prepared.row, now)
+            .await?;
+        self.dispatch_hook(prepared.hook).await?;
+        Ok(updated)
     }
 
     /// List all roles defined in `tenant`.
@@ -2324,14 +2581,12 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         role: Id,
         now: Timestamp,
     ) -> Result<(), AuthError> {
+        let prepared =
+            self.prepare_audit(None, None, None, None, ACTION_MEMBERSHIP_UPDATED, "ok", now);
         self.store
-            .revoke_role(
-                membership,
-                role,
-                self.audit_event(None, None, None, ACTION_MEMBERSHIP_UPDATED, "ok"),
-                now,
-            )
-            .await
+            .revoke_role(membership, role, prepared.row, now)
+            .await?;
+        self.dispatch_hook(prepared.hook).await
     }
 
     /// List groups defined in `tenant`.
@@ -2439,6 +2694,15 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             return Err(AuthError::Invalid);
         }
         let token = random_secret()?;
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(tenant),
+            None,
+            Some(&email),
+            ACTION_INVITATION_ISSUED,
+            "ok",
+            now,
+        );
         self.store
             .create_invitation(
                 &Invitation {
@@ -2449,10 +2713,11 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                     expires_at,
                     role_ids,
                 },
-                self.audit_event(meta, Some(tenant), None, ACTION_INVITATION_ISSUED, "ok"),
+                prepared.row,
                 now,
             )
             .await?;
+        self.dispatch_hook(prepared.hook).await?;
         Ok(token)
     }
 
@@ -2485,16 +2750,40 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         token: &str,
         now: Timestamp,
     ) -> Result<Membership, AuthError> {
-        let audit = self.audit_event(meta, None, None, ACTION_INVITATION_ACCEPTED, "ok");
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            None,
+            None,
+            None,
+            ACTION_INVITATION_ACCEPTED,
+            "ok",
+            now,
+        );
         match self
             .store
-            .accept_invitation(Id::now_v7(), &self.digest("invitation", token), audit, now)
+            .accept_invitation(
+                Id::now_v7(),
+                &self.digest("invitation", token),
+                prepared.row,
+                now,
+            )
             .await
         {
-            Ok(membership) => Ok(membership),
+            Ok(membership) => {
+                self.dispatch_hook(prepared.hook).await?;
+                Ok(membership)
+            }
             Err(AuthError::Unauthorized) => {
-                self.record(meta, None, None, ACTION_INVITATION_ACCEPTED, "denied", now)
-                    .await?;
+                self.record_with_user(
+                    meta.as_ref(),
+                    None,
+                    None,
+                    None,
+                    ACTION_INVITATION_ACCEPTED,
+                    "denied",
+                    now,
+                )
+                .await?;
                 Err(AuthError::Unauthorized)
             }
             Err(error) => Err(error),
@@ -2596,6 +2885,11 @@ pub struct Call<'a, S> {
     auth: Auth<'a, S>,
     ip: Option<String>,
     user_agent: Option<String>,
+    user_name: Option<String>,
+    node: Option<String>,
+    trace: Option<AuditTraceContext>,
+    metadata: serde_json::Map<String, serde_json::Value>,
+    dimensions: serde_json::Map<String, serde_json::Value>,
 }
 
 impl<S> std::fmt::Debug for Call<'_, S> {
@@ -2622,6 +2916,91 @@ impl<S> Call<'_, S> {
         self.user_agent = Some(user_agent.to_owned());
         self
     }
+
+    /// Add the actor's `user_name` with partial masking applied (`wf******@acme.com`).
+    #[must_use]
+    pub fn user_name(mut self, user_name: &str) -> Self {
+        let masked = redact_user_name(user_name);
+        if !masked.is_empty() {
+            self.user_name = Some(masked);
+        }
+        self
+    }
+
+    /// Add an unmasked `user_name` override when full usernames are intentionally enabled.
+    #[must_use]
+    pub fn user_name_raw(mut self, user_name: &str) -> Self {
+        let trimmed = user_name.trim();
+        if !trimmed.is_empty() {
+            self.user_name = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    /// Override the execution node hostname for this call.
+    #[must_use]
+    pub fn node(mut self, node: &str) -> Self {
+        let trimmed = node.trim();
+        if !trimmed.is_empty() {
+            self.node = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    /// Attach an [`AuditTraceContext`] for external audit hooks.
+    #[must_use]
+    pub fn trace_context(mut self, trace: AuditTraceContext) -> Self {
+        if !trace.is_empty() {
+            self.trace = Some(trace);
+        }
+        self
+    }
+
+    /// Parse and attach a W3C `traceparent` header onto [`AuditTraceContext`].
+    #[must_use]
+    pub fn traceparent(mut self, traceparent: &str) -> Self {
+        let existing_state = self.trace.as_ref().and_then(|t| t.trace_state.clone());
+        if let Some(mut ctx) =
+            AuditTraceContext::from_traceparent(traceparent, existing_state.as_deref())
+        {
+            if let Some(ref existing) = self.trace
+                && existing.span_id.is_some()
+            {
+                ctx.span_id.clone_from(&existing.span_id);
+            }
+            self.trace = Some(ctx);
+        }
+        self
+    }
+
+    /// Attach a W3C `tracestate` header onto [`AuditTraceContext`].
+    #[must_use]
+    pub fn tracestate(mut self, tracestate: &str) -> Self {
+        let trimmed = tracestate.trim();
+        if !trimmed.is_empty() {
+            let ctx = self.trace.get_or_insert_with(AuditTraceContext::default);
+            ctx.trace_state = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    /// Insert a custom JSON metadata field delivered to [`AuditHook`].
+    #[must_use]
+    pub fn metadata(mut self, key: impl Into<String>, value: impl Into<serde_json::Value>) -> Self {
+        self.metadata.insert(key.into(), value.into());
+        self
+    }
+
+    /// Insert a custom JSON dimension field delivered to [`AuditHook`].
+    #[must_use]
+    pub fn dimension(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<serde_json::Value>,
+    ) -> Self {
+        self.dimensions.insert(key.into(), value.into());
+        self
+    }
 }
 
 impl<S> Call<'_, S> {
@@ -2629,6 +3008,19 @@ impl<S> Call<'_, S> {
         Meta {
             ip: self.ip.as_deref(),
             user_agent: self.user_agent.as_deref(),
+            user_name: self.user_name.clone(),
+            node: self.node.as_deref(),
+            trace: self.trace.as_ref(),
+            metadata: if self.metadata.is_empty() {
+                None
+            } else {
+                Some(&self.metadata)
+            },
+            dimensions: if self.dimensions.is_empty() {
+                None
+            } else {
+                Some(&self.dimensions)
+            },
         }
     }
 }
@@ -3039,6 +3431,27 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
         self
     }
 
+    /// Attach an external [`AuditHook`] to this API key manager.
+    #[must_use]
+    pub fn audit_hook(mut self, hook: Arc<dyn AuditHook>) -> Self {
+        self.auth = self.auth.audit_hook(hook);
+        self
+    }
+
+    /// Configure strict vs best-effort [`AuditHookMode`] for API key audit hook emissions.
+    #[must_use]
+    pub fn audit_hook_mode(mut self, mode: AuditHookMode) -> Self {
+        self.auth = self.auth.audit_hook_mode(mode);
+        self
+    }
+
+    /// Set the default execution node hostname attached to API key audit hook events.
+    #[must_use]
+    pub fn audit_node(mut self, node: impl Into<String>) -> Self {
+        self.auth = self.auth.audit_node(node);
+        self
+    }
+
     /// Issue a user-owned key with caller-selected scopes and exclusive expiry.
     /// The raw key is returned once; no session is required or copied.
     ///
@@ -3180,21 +3593,20 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     pub async fn revoke(&self, session: &Session, id: Id, now: Timestamp) -> Result<(), AuthError> {
+        let prepared = self.auth.prepare_audit(
+            None,
+            Some(session.tenant_id),
+            Some(session.user_id),
+            None,
+            ACTION_API_KEY_REVOKED,
+            "ok",
+            now,
+        );
         self.auth
             .store
-            .revoke_api_key(
-                session.user_id,
-                id,
-                self.auth.audit_event(
-                    None,
-                    Some(session.tenant_id),
-                    Some(session.user_id),
-                    ACTION_API_KEY_REVOKED,
-                    "ok",
-                ),
-                now,
-            )
-            .await
+            .revoke_api_key(session.user_id, id, prepared.row, now)
+            .await?;
+        self.auth.dispatch_hook(prepared.hook).await
     }
 }
 
@@ -3430,6 +3842,240 @@ mod digest_tests {
         assert_eq!(
             token_digest(&key, "reset_password", "a-one-time-token").1,
             "d5210ef8cd9b9d4d7ad4d9caaee66ef36861fb4c5c321f737a5b88b3a6e3abec"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "password", feature = "session"))]
+mod audit_hook_tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+    use vaelx_auth_core::{
+        ApiKey, AuditEvent, AuditHook, AuditHookEvent, AuditHookMode, AuditTraceContext, AuthError,
+        AuthStore, Id, OneTime, PasswordCredential, Purpose, Session, Timestamp, User,
+    };
+
+    use super::{Auth, Policy};
+
+    #[derive(Default)]
+    struct MinimalHookStore {
+        audits: Mutex<Vec<AuditEvent>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AuthStore for MinimalHookStore {
+        async fn create_tenant(
+            &self,
+            _id: Id,
+            _name: &str,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn create_user(
+            &self,
+            _user: &User,
+            _hash: &str,
+            audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
+            if let Some(a) = audit {
+                self.audits.lock().unwrap().push(a);
+            }
+            Ok(())
+        }
+        async fn find_user(&self, _tenant: Id, _email: &str) -> Result<User, AuthError> {
+            Err(AuthError::NotFound)
+        }
+        async fn password(&self, _user: Id) -> Result<PasswordCredential, AuthError> {
+            Err(AuthError::NotFound)
+        }
+        async fn record_failure(
+            &self,
+            _user: Id,
+            audit: Option<AuditEvent>,
+            _now: Timestamp,
+            _until: Timestamp,
+            _limit: i32,
+        ) -> Result<(), AuthError> {
+            if let Some(a) = audit {
+                self.audits.lock().unwrap().push(a);
+            }
+            Ok(())
+        }
+        async fn complete_login(
+            &self,
+            _session: &Session,
+            _expected_hash: &str,
+            _replacement: Option<&str>,
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn find_session(
+            &self,
+            _digest: &[u8],
+            _now: Timestamp,
+        ) -> Result<Session, AuthError> {
+            Err(AuthError::NotFound)
+        }
+        async fn revoke_session(
+            &self,
+            _digest: &[u8],
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn create_one_time(
+            &self,
+            _proof: &OneTime,
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn consume_one_time(
+            &self,
+            _purpose: Purpose,
+            _digest: &[u8],
+            _hash: Option<&str>,
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<Id, AuthError> {
+            Err(AuthError::Unauthorized)
+        }
+        async fn create_api_key(&self, _key: &ApiKey, _now: Timestamp) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn find_api_key(
+            &self,
+            _digest: &[u8],
+            _prefix: &str,
+            _now: Timestamp,
+        ) -> Result<ApiKey, AuthError> {
+            Err(AuthError::NotFound)
+        }
+        async fn insert_audit(&self, event: &AuditEvent, _now: Timestamp) -> Result<(), AuthError> {
+            self.audits.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    struct CaptureHook {
+        events: Mutex<Vec<AuditHookEvent>>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl AuditHook for CaptureHook {
+        async fn on_audit(&self, event: &AuditHookEvent) -> Result<(), AuthError> {
+            if self.fail {
+                return Err(AuthError::Store);
+            }
+            self.events.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_hook_fires_with_masked_name_otel_node_and_respects_mode() {
+        let store = MinimalHookStore::default();
+        let hook = Arc::new(CaptureHook {
+            events: Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let tenant = Id::now_v7();
+        let now = Timestamp::now_utc();
+
+        // 1. Hook fires even when local SQL auditing is OFF (`.auditing(false)`).
+        let engine = Auth::new(&store, [0x11_u8; 32], Policy::default())
+            .auditing(false)
+            .audit_hook(hook.clone())
+            .audit_node("auth-node-default");
+
+        let user = engine
+            .call()
+            .ip("203.0.113.42")
+            .user_agent("VaelClient/1.0")
+            .trace_context(
+                AuditTraceContext::from_traceparent(
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                    Some("k=v"),
+                )
+                .unwrap(),
+            )
+            .metadata("flow", json!("self_signup"))
+            .dimension("region", json!("us-west-2"))
+            .sign_up(tenant, "wfischer@acme.com", "$argon2id$stub", now)
+            .await
+            .expect("sign_up ok");
+
+        assert!(store.audits.lock().unwrap().is_empty());
+        let events = hook.events.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert_eq!(ev.name, "auth.user.created");
+        assert_eq!(ev.outcome, "ok");
+        assert_eq!(ev.tenant_id, Some(tenant));
+        assert_eq!(ev.user_id, Some(user.id));
+        assert_eq!(ev.user_name.as_deref(), Some("wf******@acme.com"));
+        assert_eq!(ev.ip.as_deref(), Some("203.0.113.42"));
+        assert_eq!(ev.user_agent.as_deref(), Some("VaelClient/1.0"));
+        assert_eq!(ev.node.as_deref(), Some("auth-node-default"));
+        assert_eq!(
+            ev.trace.trace_id.as_deref(),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        );
+        assert_eq!(ev.metadata["flow"], json!("self_signup"));
+        assert_eq!(ev.dimensions["region"], json!("us-west-2"));
+
+        // 2. Denied sign-in for unknown email still emits hook + SQL row when auditing(true).
+        let dual_engine = Auth::new(&store, [0x11_u8; 32], Policy::default())
+            .auditing(true)
+            .audit_hook(hook.clone());
+        let err = dual_engine
+            .call()
+            .user_name("Alice Smith")
+            .node("override-node")
+            .begin_sign_in(tenant, "alice@acme.com", now)
+            .await
+            .unwrap_err();
+        assert_eq!(err, AuthError::Unauthorized);
+        assert_eq!(store.audits.lock().unwrap().len(), 1);
+        let events = hook.events.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].outcome, "denied");
+        assert_eq!(events[1].user_name.as_deref(), Some("Al*** Sm***"));
+        assert_eq!(events[1].node.as_deref(), Some("override-node"));
+        assert_eq!(events[1].id, store.audits.lock().unwrap()[0].id);
+
+        // 3. BestEffort ignores failing hook; Strict fails closed with AuthError::Store.
+        let failing_hook = Arc::new(CaptureHook {
+            events: Mutex::new(Vec::new()),
+            fail: true,
+        });
+        let best_effort = Auth::new(&store, [0x11_u8; 32], Policy::default())
+            .audit_hook(failing_hook.clone())
+            .audit_hook_mode(AuditHookMode::BestEffort);
+        assert!(
+            best_effort
+                .sign_up(tenant, "ok@acme.com", "$argon2id$stub", now)
+                .await
+                .is_ok()
+        );
+
+        let strict = Auth::new(&store, [0x11_u8; 32], Policy::default())
+            .audit_hook(failing_hook)
+            .audit_hook_mode(AuditHookMode::Strict);
+        assert_eq!(
+            strict
+                .sign_up(tenant, "strict@acme.com", "$argon2id$stub", now)
+                .await
+                .unwrap_err(),
+            AuthError::Store
         );
     }
 }

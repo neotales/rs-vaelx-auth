@@ -13,9 +13,10 @@ use vaelx_auth::{Auth, Policy};
 #[cfg(feature = "password")]
 use vaelx_auth::{hash_password, verify_password};
 use vaelx_auth_core::{
-    ApiKey, ApiKeySummary, AuditEvent, AuthError, AuthModules, AuthStore, EffectiveAccess,
-    GroupRecord, Id, Invitation, Membership, MembershipStatus, MfaFactor, OneTime, PasskeyRecord,
-    PasswordCredential, PermissionRecord, Purpose, RoleRecord, Session, Timestamp, User,
+    ApiKey, ApiKeySummary, AuditEvent, AuditHook, AuditHookMode, AuthError, AuthModules, AuthStore,
+    EffectiveAccess, GroupRecord, Id, Invitation, Membership, MembershipStatus, MfaFactor, OneTime,
+    PasskeyRecord, PasswordCredential, PermissionRecord, Purpose, RoleRecord, Session, Timestamp,
+    User,
 };
 use vaelx_laravel_dbapi::{MigrationModule, MigrationRegistryError};
 use zeroize::Zeroizing;
@@ -898,6 +899,9 @@ pub struct VaelAuth {
     pub(crate) origins: Option<Vec<String>>,
     pub(crate) csrf: crate::config::CsrfPolicy,
     pub(crate) auditing: bool,
+    pub(crate) audit_hook: Option<Arc<dyn AuditHook>>,
+    pub(crate) audit_hook_mode: AuditHookMode,
+    pub(crate) audit_node: Option<String>,
     pub(crate) roles: bool,
     pub(crate) groups: bool,
     pub(crate) api_key_prefix: Option<String>,
@@ -985,6 +989,9 @@ impl VaelAuth {
             origins: config.origins.clone(),
             csrf: config.csrf,
             auditing: config.auditing,
+            audit_hook: config.audit_hook.clone(),
+            audit_hook_mode: config.audit_hook_mode,
+            audit_node: config.audit_node.clone(),
             roles: config.roles,
             groups: config.groups.unwrap_or(config.roles),
             api_key_prefix: config.api_key_prefix.clone(),
@@ -1209,9 +1216,19 @@ impl VaelAuth {
     /// Returns the configured [`Auth`] workflow handle with session caching and auditing wired.
     #[must_use]
     pub fn engine(&self) -> Auth<'_, SharedAuthStore> {
-        let engine = Auth::new(&self.store, **self.digest_key, self.policy).auditing(self.auditing);
+        let mut engine = Auth::new(&self.store, **self.digest_key, self.policy)
+            .auditing(self.auditing)
+            .audit_hook_mode(self.audit_hook_mode);
+        if let Some(ref hook) = self.audit_hook {
+            engine = engine.audit_hook(Arc::clone(hook));
+        }
+        if let Some(ref node) = self.audit_node {
+            engine = engine.audit_node(node);
+        }
         #[cfg(feature = "session")]
-        let engine = engine.session_cache(Arc::clone(&self.session_cache));
+        {
+            engine = engine.session_cache(Arc::clone(&self.session_cache));
+        }
         engine
     }
 
@@ -1222,15 +1239,23 @@ impl VaelAuth {
         let prefix = self.api_key_prefix.as_deref()?;
         ApiKeys::new(&self.store, **self.digest_key, Some(prefix))
             .ok()
-            .map(|keys| keys.auditing(self.auditing))
+            .map(|keys| {
+                let mut configured = keys
+                    .auditing(self.auditing)
+                    .audit_hook_mode(self.audit_hook_mode);
+                if let Some(ref hook) = self.audit_hook {
+                    configured = configured.audit_hook(Arc::clone(hook));
+                }
+                if let Some(ref node) = self.audit_node {
+                    configured = configured.audit_node(node);
+                }
+                configured
+            })
     }
 
     #[cfg(feature = "apikeys")]
     pub(crate) fn api_keys_with_default(&self) -> Option<ApiKeys<'_, SharedAuthStore>> {
-        let prefix = self.api_key_prefix.as_deref()?;
-        ApiKeys::new(&self.store, **self.digest_key, Some(prefix))
-            .ok()
-            .map(|keys| keys.auditing(self.auditing))
+        self.api_keys()
     }
 
     /// Validates a raw Vael Auth session bearer token and returns the authenticated user.

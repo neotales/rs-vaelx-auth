@@ -123,16 +123,26 @@ impl<S: AuthStore> Auth<'_, S> {
                 .map_err(|_| AuthError::Unauthorized)?;
             record_of(&passkey, 0)?
         };
-        let audit = self.audit_event(
-            meta,
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
             None,
             Some(user),
+            None,
             crate::ACTION_PASSKEY_REGISTERED,
             "ok",
+            now,
         );
         self.store
-            .complete_passkey_registration(user, KIND_REGISTER, &challenge, &record, audit, now)
-            .await
+            .complete_passkey_registration(
+                user,
+                KIND_REGISTER,
+                &challenge,
+                &record,
+                prepared.row,
+                now,
+            )
+            .await?;
+        self.dispatch_hook(prepared.hook).await
     }
 
     /// Start passkey login for an account identified by email.
@@ -172,10 +182,11 @@ impl<S: AuthStore> Auth<'_, S> {
         {
             Ok(user) => user,
             Err(AuthError::Unauthorized) => {
-                self.record(
-                    meta,
+                self.record_with_user(
+                    meta.as_ref(),
                     Some(tenant),
                     None,
+                    Some(&email),
                     crate::ACTION_SESSION_DENIED,
                     "denied",
                     now,
@@ -187,10 +198,11 @@ impl<S: AuthStore> Auth<'_, S> {
         };
         let records = self.store.list_passkeys(user.id).await?;
         if records.is_empty() {
-            self.record(
-                meta,
+            self.record_with_user(
+                meta.as_ref(),
                 Some(tenant),
                 Some(user.id),
+                Some(&user.email),
                 crate::ACTION_SESSION_DENIED,
                 "denied",
                 now,
@@ -262,10 +274,11 @@ impl<S: AuthStore> Auth<'_, S> {
         };
         let Ok(result) = verified else {
             let tenant = self.store.user_tenant(user).await.ok();
-            self.record(
-                meta,
+            self.record_with_user(
+                meta.as_ref(),
                 tenant,
                 Some(user),
+                None,
                 crate::ACTION_SESSION_DENIED,
                 "denied",
                 now,
@@ -301,16 +314,19 @@ impl<S: AuthStore> Auth<'_, S> {
             token_digest: crate::versioned(keyed),
             expires_at: now + self.policy.session_ttl,
         };
-        let audit = self.audit_event(
-            meta,
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
             Some(tenant),
             Some(user),
+            None,
             crate::ACTION_SESSION_ISSUED,
             "ok",
+            now,
         );
         self.store
-            .complete_passkey_login(KIND_LOGIN, &challenge, &session, &record, audit, now)
+            .complete_passkey_login(KIND_LOGIN, &challenge, &session, &record, prepared.row, now)
             .await?;
+        self.dispatch_hook(prepared.hook).await?;
         Ok(IssuedSession { token, digest_hex })
     }
 }

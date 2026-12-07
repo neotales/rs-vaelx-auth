@@ -421,6 +421,12 @@ fn call_for<'a>(
     if let Some(ua) = request.header(header::USER_AGENT) {
         call = call.user_agent(ua);
     }
+    if let Some(tp) = request.header("traceparent") {
+        call = call.traceparent(tp);
+    }
+    if let Some(ts) = request.header("tracestate") {
+        call = call.tracestate(ts);
+    }
     call
 }
 

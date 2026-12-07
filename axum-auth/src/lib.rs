@@ -25,6 +25,9 @@ use serde_json::json;
 use tokio::sync::RwLock;
 use vaelx_auth::{ApiKeys, Auth, Policy, SessionCache, hash_password, verify_password};
 use vaelx_auth_core::{ApiKeySummary, AuthError, AuthStore, EffectiveAccess, Id, Timestamp};
+pub use vaelx_auth_core::{
+    AuditHook, AuditHookEvent, AuditHookMode, AuditTraceContext, NoopAuditHook,
+};
 use zeroize::Zeroizing;
 
 pub use middleware::{RequireAuthLayer, RequireAuthMiddleware};
@@ -68,6 +71,9 @@ pub struct AxumAuth {
     session_cookie: String,
     pub(crate) cookie_secure: bool,
     auditing: bool,
+    audit_hook: Option<Arc<dyn AuditHook>>,
+    audit_hook_mode: AuditHookMode,
+    audit_node: Option<String>,
     api_key_prefix: Option<String>,
     tenant_resolution: TenantResolutionConfig,
     ensured_tenants: Arc<RwLock<HashSet<Id>>>,
@@ -80,6 +86,9 @@ impl fmt::Debug for AxumAuth {
             .field("tenant_id", &self.tenant_id)
             .field("session_cookie", &self.session_cookie)
             .field("auditing", &self.auditing)
+            .field("has_audit_hook", &self.audit_hook.is_some())
+            .field("audit_hook_mode", &self.audit_hook_mode)
+            .field("audit_node", &self.audit_node)
             .field("api_key_prefix", &self.api_key_prefix)
             .finish_non_exhaustive()
     }
@@ -101,6 +110,9 @@ impl AxumAuth {
             session_cookie: DEFAULT_SESSION_COOKIE.to_owned(),
             cookie_secure: true,
             auditing: false,
+            audit_hook: None,
+            audit_hook_mode: AuditHookMode::BestEffort,
+            audit_node: None,
             api_key_prefix: None,
             tenant_resolution: TenantResolutionConfig::default(),
             ensured_tenants: Arc::new(RwLock::new(ensured)),
@@ -139,6 +151,30 @@ impl AxumAuth {
     #[must_use]
     pub const fn auditing(mut self, enabled: bool) -> Self {
         self.auditing = enabled;
+        self
+    }
+
+    /// Attaches an external [`AuditHook`] invoked on audited auth transitions and denials.
+    #[must_use]
+    pub fn audit_hook(mut self, hook: Arc<dyn AuditHook>) -> Self {
+        self.audit_hook = Some(hook);
+        self
+    }
+
+    /// Configures strict vs best-effort delivery semantics for [`Self::audit_hook`].
+    #[must_use]
+    pub const fn audit_hook_mode(mut self, mode: AuditHookMode) -> Self {
+        self.audit_hook_mode = mode;
+        self
+    }
+
+    /// Sets the execution node hostname attached to [`AuditHookEvent::node`].
+    #[must_use]
+    pub fn audit_node(mut self, node: impl Into<String>) -> Self {
+        let trimmed = node.into().trim().to_owned();
+        if !trimmed.is_empty() {
+            self.audit_node = Some(trimmed);
+        }
         self
     }
 
@@ -198,9 +234,17 @@ impl AxumAuth {
     /// Returns the configured [`Auth`] workflow handle.
     #[must_use]
     pub fn engine(&self) -> Auth<'_, SharedAuthStore> {
-        Auth::new(&self.store, **self.digest_key, self.policy)
+        let mut engine = Auth::new(&self.store, **self.digest_key, self.policy)
             .auditing(self.auditing)
-            .session_cache(Arc::clone(&self.session_cache))
+            .audit_hook_mode(self.audit_hook_mode)
+            .session_cache(Arc::clone(&self.session_cache));
+        if let Some(ref hook) = self.audit_hook {
+            engine = engine.audit_hook(Arc::clone(hook));
+        }
+        if let Some(ref node) = self.audit_node {
+            engine = engine.audit_node(node);
+        }
+        engine
     }
 
     /// Returns an [`ApiKeys`] verifier/issuer when API keys are configured.
@@ -209,7 +253,18 @@ impl AxumAuth {
         let prefix = self.api_key_prefix.as_deref()?;
         ApiKeys::new(&self.store, **self.digest_key, Some(prefix))
             .ok()
-            .map(|k| k.auditing(self.auditing))
+            .map(|keys| {
+                let mut configured = keys
+                    .auditing(self.auditing)
+                    .audit_hook_mode(self.audit_hook_mode);
+                if let Some(ref hook) = self.audit_hook {
+                    configured = configured.audit_hook(Arc::clone(hook));
+                }
+                if let Some(ref node) = self.audit_node {
+                    configured = configured.audit_node(node);
+                }
+                configured
+            })
     }
 
     /// Ensures the tenant row for `slug` exists in storage.

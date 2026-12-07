@@ -772,3 +772,69 @@ async fn laravel_auth_models_query_via_dbapi() {
     let role_count = VaelRoleModel::query(&*pool).count().await.unwrap();
     assert_eq!(role_count, 3);
 }
+
+#[tokio::test]
+async fn laravel_auth_emits_audit_hook_with_trace_context_and_node() {
+    use std::sync::{Arc, Mutex};
+    use vaelx_laravel_auth::{AuditHook, AuditHookEvent, AuditHookMode};
+
+    #[derive(Default)]
+    struct TestHook(Mutex<Vec<AuditHookEvent>>);
+
+    #[async_trait::async_trait]
+    impl AuditHook for TestHook {
+        async fn on_audit(&self, event: &AuditHookEvent) -> Result<(), vaelx_auth_core::AuthError> {
+            self.0.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    let hook = Arc::new(TestHook::default());
+    let cfg = VaelAuthConfig::sqlite_memory("hook-laravel", TEST_DIGEST_KEY)
+        .cookie_secure(false)
+        .allowed_origins([LOCAL_ORIGIN])
+        .audit_hook(Arc::clone(&hook) as Arc<dyn AuditHook>)
+        .audit_hook_mode(AuditHookMode::Strict)
+        .audit_node("laravel-web-01");
+
+    let app = Application::configure()
+        .with_env("APP_KEY", test_app_key())
+        .with_vael_auth(cfg)
+        .create();
+
+    app.post("/auth/sign-up")
+        .header("origin", LOCAL_ORIGIN)
+        .header("user-agent", "LaravelTestAgent/2.0")
+        .header(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        )
+        .header("tracestate", "congo=t61rcWkgMzE")
+        .cookie("neotales.csrf", CSRF_TOKEN)
+        .header("x-csrf-token", CSRF_TOKEN)
+        .json(json!({ "email": "wfischer@example.com", "password": "HookPassword123!" }))
+        .await
+        .assert_status(201);
+
+    let events = hook.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].name, "auth.user.created");
+    assert_eq!(events[0].user_name.as_deref(), Some("wf******@example.com"));
+    assert_eq!(
+        events[0].user_agent.as_deref(),
+        Some("LaravelTestAgent/2.0")
+    );
+    assert_eq!(events[0].node.as_deref(), Some("laravel-web-01"));
+    assert_eq!(
+        events[0].trace.trace_id.as_deref(),
+        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    );
+    assert_eq!(
+        events[0].trace.parent_span_id.as_deref(),
+        Some("00f067aa0ba902b7")
+    );
+    assert_eq!(
+        events[0].trace.trace_state.as_deref(),
+        Some("congo=t61rcWkgMzE")
+    );
+}

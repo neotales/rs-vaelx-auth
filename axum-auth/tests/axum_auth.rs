@@ -283,3 +283,76 @@ async fn axum_auth_extractors_middleware_and_relocatable_routes_work() {
 
     exercise_api_keys(&app, &cookie_hdr).await;
 }
+
+#[tokio::test]
+async fn axum_auth_forwards_audit_hook_node_and_w3c_trace_headers() {
+    use std::sync::Mutex;
+    use vaelx_axum_auth::{AuditHook, AuditHookEvent, AuditHookMode};
+
+    #[derive(Default)]
+    struct TestHook(Mutex<Vec<AuditHookEvent>>);
+
+    #[async_trait::async_trait]
+    impl AuditHook for TestHook {
+        async fn on_audit(&self, event: &AuditHookEvent) -> Result<(), vaelx_auth_core::AuthError> {
+            self.0.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    let store = open_memory_with_modules_and_ledger(AuthModules::all(), "test_ledger")
+        .await
+        .expect("sqlite memory store");
+    let store: Arc<dyn AuthStore> = Arc::new(store);
+    let tenant_id = AxumAuth::tenant_id_for_slug("hook-acme");
+    store
+        .create_tenant(tenant_id, "hook-acme", Timestamp::now_utc())
+        .await
+        .expect("create tenant");
+
+    let hook = Arc::new(TestHook::default());
+    let auth = AxumAuth::new(store, tenant_id, [0x42_u8; 32])
+        .cookie_secure(false)
+        .trust_proxy(true)
+        .audit_hook(Arc::clone(&hook) as Arc<dyn AuditHook>)
+        .audit_hook_mode(AuditHookMode::Strict)
+        .audit_node("axum-edge-01");
+
+    let app = axum::Router::new().nest("/auth", axum_auth_router(auth));
+    let body =
+        json!({ "email": "wfischer@acme.test", "password": "StrongPassword123!" }).to_string();
+    let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/auth/sign-up")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "198.51.100.77, 10.0.0.1")
+                .header(header::USER_AGENT, "AxumTestAgent/1.0")
+                .header("traceparent", traceparent)
+                .header("tracestate", "vendor=1")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let events = hook.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].name, "auth.user.created");
+    assert_eq!(events[0].user_name.as_deref(), Some("wf******@acme.test"));
+    assert_eq!(events[0].ip.as_deref(), Some("198.51.100.77"));
+    assert_eq!(events[0].user_agent.as_deref(), Some("AxumTestAgent/1.0"));
+    assert_eq!(events[0].node.as_deref(), Some("axum-edge-01"));
+    assert_eq!(
+        events[0].trace.trace_id.as_deref(),
+        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    );
+    assert_eq!(
+        events[0].trace.parent_span_id.as_deref(),
+        Some("00f067aa0ba902b7")
+    );
+    assert_eq!(events[0].trace.trace_state.as_deref(), Some("vendor=1"));
+}

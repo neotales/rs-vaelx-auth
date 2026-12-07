@@ -168,6 +168,139 @@ impl AuditSink for NoopAuditSink {
     }
 }
 
+/// W3C `OpenTelemetry` trace correlation attached to [`AuditHookEvent`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditTraceContext {
+    /// Lowercase 32-hex W3C Trace ID.
+    pub trace_id: Option<String>,
+    /// Lowercase 16-hex active Span ID.
+    pub span_id: Option<String>,
+    /// Lowercase 16-hex parent Span ID.
+    pub parent_span_id: Option<String>,
+    /// W3C `trace_flags` byte (`0` or `1`).
+    pub trace_flags: Option<u8>,
+    /// Optional W3C `tracestate` header value.
+    pub trace_state: Option<String>,
+}
+
+impl AuditTraceContext {
+    /// Parses a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) and optional `tracestate`.
+    #[must_use]
+    pub fn from_traceparent(traceparent: &str, tracestate: Option<&str>) -> Option<Self> {
+        let trimmed = traceparent.trim();
+        let mut parts = trimmed.split('-');
+        let version = parts.next()?;
+        let trace_id = parts.next()?;
+        let parent_id = parts.next()?;
+        let flags_hex = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        if version.len() != 2
+            || !version.bytes().all(|b| b.is_ascii_hexdigit())
+            || version.eq_ignore_ascii_case("ff")
+        {
+            return None;
+        }
+        let valid_hex = |s: &str, len: usize| {
+            s.len() == len
+                && s.bytes().all(|b| b.is_ascii_hexdigit())
+                && s.bytes().any(|b| b != b'0')
+        };
+        if !valid_hex(trace_id, 32) || !valid_hex(parent_id, 16) {
+            return None;
+        }
+        if flags_hex.len() != 2 || !flags_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let trace_flags = u8::from_str_radix(flags_hex, 16).ok()?;
+        let parsed_state = tracestate
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        Some(Self {
+            trace_id: Some(trace_id.to_ascii_lowercase()),
+            span_id: None,
+            parent_span_id: Some(parent_id.to_ascii_lowercase()),
+            trace_flags: Some(trace_flags),
+            trace_state: parsed_state,
+        })
+    }
+
+    /// Returns `true` when all trace correlation fields are unset.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.trace_id.is_none()
+            && self.span_id.is_none()
+            && self.parent_span_id.is_none()
+            && self.trace_flags.is_none()
+            && self.trace_state.is_none()
+    }
+}
+
+/// Rich, sink-ready audit envelope delivered to external [`AuditHook`] adapters
+/// (for example `vaelx-audit` pipelines, SIEM forwarders, Azure Log Analytics, or WORM archives).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditHookEvent {
+    /// `UUIDv7` identifier matching the corresponding local `AuditEvent` when enabled.
+    pub id: Id,
+    /// Stable action name (e.g., `"auth.session.issued"`, `"auth.sign_in.failed"`).
+    pub name: String,
+    /// `"ok"`, `"denied"`, or `"error"`.
+    pub outcome: String,
+    /// UTC timestamp when the action was recorded.
+    pub timestamp: Timestamp,
+    /// Owning tenant, when known.
+    pub tenant_id: Option<Id>,
+    /// Actor user ID, when known.
+    pub user_id: Option<Id>,
+    /// Optional masked-by-default actor username/email.
+    pub user_name: Option<String>,
+    /// Client IP address observed on the call, when supplied.
+    pub ip: Option<String>,
+    /// Client `User-Agent` observed on the call, when supplied.
+    pub user_agent: Option<String>,
+    /// Execution node hostname, when supplied on the `Auth` engine or `Call`.
+    pub node: Option<String>,
+    /// `OpenTelemetry` W3C trace/span correlation context.
+    pub trace: AuditTraceContext,
+    /// Custom structured metadata JSON object (`{}` by default).
+    pub metadata: serde_json::Value,
+    /// Custom structured analytics dimensions JSON object (`{}` by default).
+    pub dimensions: serde_json::Value,
+}
+
+/// Controls whether an [`AuditHook`] delivery failure aborts the auth operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuditHookMode {
+    /// Log/ignore hook errors so auth traffic keeps flowing when an external sink is degraded.
+    #[default]
+    BestEffort,
+    /// Propagate [`AuthError::Store`] to the caller when the hook returns an error.
+    Strict,
+}
+
+/// Asynchronous hook invoked for external audit pipelines (`rs-vaelx-audit`, SIEM, WORM archives).
+#[async_trait]
+pub trait AuditHook: Send + Sync {
+    /// Deliver one rich, secret-free [`AuditHookEvent`].
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Store`] when delivery fails.
+    async fn on_audit(&self, event: &AuditHookEvent) -> Result<(), AuthError>;
+}
+
+/// Default no-op external audit hook.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopAuditHook;
+
+#[async_trait]
+impl AuditHook for NoopAuditHook {
+    async fn on_audit(&self, _event: &AuditHookEvent) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
 /// Structured telemetry observation emitted by the server or auth engine.
 ///
 /// Never carries passwords, tokens, session cookies, or raw API keys.

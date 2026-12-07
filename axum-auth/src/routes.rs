@@ -79,6 +79,34 @@ fn format_session_cookie(auth: &AxumAuth, token: &str, clear: bool) -> String {
     text
 }
 
+fn call_for<'a>(
+    scoped: &AxumAuth,
+    engine: &'a vaelx_auth::Auth<'a, crate::SharedAuthStore>,
+    headers: &HeaderMap,
+) -> vaelx_auth::Call<'a, crate::SharedAuthStore> {
+    let mut call = engine.call();
+    if scoped.trust_proxy
+        && let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(first) = forwarded.split(',').next().map(str::trim)
+        && !first.is_empty()
+    {
+        call = call.ip(first);
+    }
+    if let Some(ua) = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+    {
+        call = call.user_agent(ua);
+    }
+    if let Some(tp) = headers.get("traceparent").and_then(|v| v.to_str().ok()) {
+        call = call.traceparent(tp);
+    }
+    if let Some(ts) = headers.get("tracestate").and_then(|v| v.to_str().ok()) {
+        call = call.tracestate(ts);
+    }
+    call
+}
+
 async fn sign_up(
     State(auth): State<AxumAuth>,
     headers: HeaderMap,
@@ -93,8 +121,7 @@ async fn sign_up(
     };
     let engine = scoped.engine();
     let now = Timestamp::now_utc();
-    match engine
-        .call()
+    match call_for(&scoped, &engine, &headers)
         .sign_up(scoped.tenant_id(), &body.email, &hash, now)
         .await
     {
@@ -123,8 +150,8 @@ async fn sign_in(
     };
     let engine = scoped.engine();
     let now = Timestamp::now_utc();
-    let attempt = match engine
-        .call()
+    let call = call_for(&scoped, &engine, &headers);
+    let attempt = match call
         .begin_sign_in(scoped.tenant_id(), &body.email, now)
         .await
     {
@@ -161,8 +188,7 @@ async fn sign_in(
     } else {
         SignInOutcome::Failed
     };
-    match engine
-        .call()
+    match call
         .finish_sign_in(attempt, outcome, now)
         .await
         .map(IntoFinishedSignIn::into_finished_sign_in)
@@ -190,9 +216,8 @@ async fn sign_out(State(auth): State<AxumAuth>, headers: HeaderMap) -> Response 
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant error");
     };
     if let Some(raw_cookie) = crate::extract_cookie(&headers, scoped.session_cookie_name()) {
-        let _ = scoped
-            .engine()
-            .call()
+        let engine = scoped.engine();
+        let _ = call_for(&scoped, &engine, &headers)
             .sign_out(raw_cookie, Timestamp::now_utc())
             .await;
     }

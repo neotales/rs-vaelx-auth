@@ -59,6 +59,7 @@ pub use service::{SharedAuthStore, VaelAuth, auth_migration_modules};
 pub use user::{AuthMethod, VaelUser};
 pub use vaelx_auth::{Policy, Secret};
 pub use vaelx_auth_core::{
-    ApiKeySummary, AuthError, AuthModules, AuthStore, EffectiveAccess, GroupRecord, Id, Membership,
-    MembershipStatus, PermissionRecord, Purpose, RoleRecord, SEEDED_ROLES, Timestamp,
+    ApiKeySummary, AuditHook, AuditHookEvent, AuditHookMode, AuditTraceContext, AuthError,
+    AuthModules, AuthStore, EffectiveAccess, GroupRecord, Id, Membership, MembershipStatus,
+    NoopAuditHook, PermissionRecord, Purpose, RoleRecord, SEEDED_ROLES, Timestamp,
 };
