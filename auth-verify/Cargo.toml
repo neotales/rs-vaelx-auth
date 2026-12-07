@@ -1,7 +1,7 @@
 [package]
 name = "vaelx-auth-verify"
 description = "Zero-database stateless EdDSA (Ed25519) JWT and JWKS verifier for OIDC tokens"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

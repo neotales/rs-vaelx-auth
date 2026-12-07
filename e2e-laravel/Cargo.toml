@@ -1,7 +1,7 @@
 [package]
 name = "vaelx-auth-e2e-laravel"
 description = "Non-shipping Laravel Rust E2E test harness serving vaelx-laravel-auth JSON, HTMX, and static UI examples"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 publish = false
 edition.workspace = true
 rust-version.workspace = true

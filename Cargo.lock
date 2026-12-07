@@ -5115,7 +5115,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5139,7 +5139,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-core"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -5149,7 +5149,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-e2e-axum"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "axum",
  "http",
@@ -5172,7 +5172,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-e2e-laravel"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "laravel-rust",
@@ -5192,7 +5192,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-oidc"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -5211,7 +5211,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-store-mssql"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "neotales-dbapi",
@@ -5229,7 +5229,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-store-mysql"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "neotales-dbapi",
@@ -5247,7 +5247,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-store-postgres"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5267,7 +5267,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-store-sqlite"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5287,7 +5287,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-verify"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5298,7 +5298,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-axum-auth"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -5317,7 +5317,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-laravel-auth"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

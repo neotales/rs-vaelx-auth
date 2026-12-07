@@ -6,7 +6,7 @@ Embeddable multi-tenant Rust authentication engine, database stores, OIDC/JWT cr
 
 By [x0craft](https://github.com/x0craft).
 
-[![CI](https://github.com/neotales/rs-vaelx-auth/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-vaelx-auth/actions/workflows/ci.yml)
+[![CI](https://github.com/neotales/rs-vaelx-auth/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-vaelx-auth/actions/workflows/ci.yml) [![Crates.io](https://img.shields.io/crates/v/vaelx-auth.svg)](https://crates.io/crates/vaelx-auth) [![docs.rs](https://docs.rs/vaelx-auth/badge.svg)](https://docs.rs/vaelx-auth)
 
 ## Crates
 
