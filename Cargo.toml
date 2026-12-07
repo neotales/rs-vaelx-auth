@@ -1,0 +1,93 @@
+[workspace]
+resolver = "3"
+members = [
+  "auth-core",
+  "auth-verify",
+  "auth",
+  "auth-oidc",
+  "auth-store-sqlite",
+  "auth-store-postgres",
+  "auth-store-mysql",
+  "auth-store-mssql",
+  "axum-auth",
+  "laravel-auth",
+  "e2e-axum",
+  "e2e-laravel",
+]
+default-members = [
+  "auth-core",
+  "auth-verify",
+  "auth",
+  "auth-oidc",
+  "auth-store-sqlite",
+  "auth-store-postgres",
+  "auth-store-mysql",
+  "auth-store-mssql",
+  "axum-auth",
+  "laravel-auth",
+  "e2e-axum",
+  "e2e-laravel",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-vaelx-auth"
+
+[workspace.dependencies]
+laravel-rust = { version = "=0.2.0", default-features = false }
+vaelx-laravel-dbapi = "0.0.0-alpha.1"
+
+neotales-dbapi = "0.0.0-alpha.3"
+neotales-dbapi-sqlite = "0.0.0-alpha.3"
+neotales-dbapi-postgres = "0.0.0-alpha.3"
+neotales-dbapi-mysql = "0.0.0-alpha.3"
+neotales-dbapi-mssql = "0.0.0-alpha.3"
+neotales-migration = "0.0.0-alpha.3"
+neotales-migration-sqlite = "0.0.0-alpha.3"
+neotales-migration-postgres = "0.0.0-alpha.3"
+neotales-migration-mysql = "0.0.0-alpha.3"
+neotales-migration-mssql = "0.0.0-alpha.3"
+
+vaelx-auth-core = { path = "auth-core", version = "0.0.0-alpha.0" }
+vaelx-auth-verify = { path = "auth-verify", version = "0.0.0-alpha.0" }
+vaelx-auth = { path = "auth", version = "0.0.0-alpha.0" }
+vaelx-auth-store-sqlite = { path = "auth-store-sqlite", version = "0.0.0-alpha.0" }
+vaelx-auth-store-postgres = { path = "auth-store-postgres", version = "0.0.0-alpha.0" }
+vaelx-auth-store-mysql = { path = "auth-store-mysql", version = "0.0.0-alpha.0" }
+vaelx-auth-store-mssql = { path = "auth-store-mssql", version = "0.0.0-alpha.0" }
+vaelx-axum-auth = { path = "axum-auth", version = "0.0.0-alpha.0" }
+vaelx-laravel-auth = { path = "laravel-auth", version = "0.0.0-alpha.0" }
+
+aes-gcm = "0.11.1"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
+getrandom = "0.4"
+http = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.24"
+time = "0.3"
+tokio = { version = "1.47", features = ["rt", "sync", "time"] }
+url = "2.5.9"
+uuid = { version = "1", features = ["v5", "v7", "serde"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

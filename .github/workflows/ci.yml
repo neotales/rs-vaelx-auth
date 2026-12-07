@@ -1,0 +1,151 @@
+name: ci
+
+# Virtual workspace with ten shippable crates plus two non-shipping E2E apps
+# (`e2e-axum` and `e2e-laravel`) and five frontend examples (`examples/`).
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test (Linux with Docker)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --workspace --all-targets --all-features
+
+      - name: Test (non-Docker platforms)
+        if: matrix.os != 'ubuntu-latest'
+        run: |
+          cargo test --workspace --exclude vaelx-auth-store-postgres --all-targets --all-features
+          cargo test -p vaelx-auth-store-postgres --lib --all-features
+
+      - name: Doc tests
+        run: cargo test --workspace --doc --all-features
+
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --all-features --no-deps
+
+  msrv:
+    name: msrv
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: msrv
+
+      - name: Check the declared minimum Rust version
+        run: |
+          cargo metadata --no-deps --format-version 1 > metadata.json
+          python3 - <<'PY'
+          import json
+          import sys
+
+          with open("metadata.json", encoding="utf-8") as handle:
+              packages = json.load(handle)["packages"]
+
+          if not packages:
+              sys.exit("cargo metadata listed no packages")
+
+          failed = False
+          for package in packages:
+              declared = package.get("rust_version") or ""
+              print(f"{package['name']}: rust-version {declared or '<unset>'}")
+              if declared != "1.100":
+                  print(
+                      f"::error::{package['name']} must declare "
+                      f'rust-version = "1.100", found {declared or "<unset>"}.'
+                  )
+                  failed = True
+          sys.exit(1 if failed else 0)
+          PY
+
+      - name: Test on the minimum supported Rust version
+        run: cargo test --workspace --all-targets --all-features
+
+      - name: Doc tests on the minimum supported Rust version
+        run: cargo test --workspace --doc --all-features
+
+  ui-examples:
+    name: ui examples
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Build react-shadcn example
+        run: |
+          cd examples/react-shadcn
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Build svelte-shadcn example
+        run: |
+          cd examples/svelte-shadcn
+          pnpm install --frozen-lockfile
+          pnpm run check
+          pnpm run build
+
+      - name: Build vue example
+        run: |
+          cd examples/vue
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Build solid example
+        run: |
+          cd examples/solid
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Check htmx example assets
+        run: |
+          test -s examples/htmx/index.html
+          test -s examples/htmx/styles.css
+          test -s examples/htmx/htmx.min.js

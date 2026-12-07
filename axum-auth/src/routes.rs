@@ -1,0 +1,358 @@
+//! Relocatable Axum HTTP router for core Vael Auth session and API key endpoints.
+
+use std::fmt;
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use time::Duration;
+use vaelx_auth::{IntoFinishedSignIn, SignInOutcome, hash_password, verify_password};
+use vaelx_auth_core::{AuthError, Id, Timestamp, User};
+use zeroize::Zeroizing;
+
+use crate::AxumAuth;
+
+#[derive(Deserialize)]
+#[serde(from = "String")]
+struct Password(Zeroizing<String>);
+
+impl From<String> for Password {
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+}
+
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Password([redacted])")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CredentialsBody {
+    email: String,
+    password: Password,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateApiKeyBody {
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+fn fail(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({ "error": msg }))).into_response()
+}
+
+fn auth_error_response(err: AuthError) -> Response {
+    let (status, msg) = match err {
+        AuthError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+        AuthError::Invalid => (StatusCode::BAD_REQUEST, "invalid request"),
+        AuthError::NotFound => (StatusCode::NOT_FOUND, "not found"),
+        AuthError::Conflict => (StatusCode::CONFLICT, "conflict"),
+        AuthError::Store => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+        AuthError::Unsupported => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
+    };
+    fail(status, msg)
+}
+
+fn format_session_cookie(auth: &AxumAuth, token: &str, clear: bool) -> String {
+    let mut text = format!(
+        "{}={}; Path=/; SameSite=Lax; HttpOnly",
+        auth.session_cookie_name(),
+        token
+    );
+    if clear {
+        text.push_str("; Max-Age=0");
+    }
+    if auth.cookie_secure {
+        text.push_str("; Secure");
+    }
+    text
+}
+
+async fn sign_up(
+    State(auth): State<AxumAuth>,
+    headers: HeaderMap,
+    Json(body): Json<CredentialsBody>,
+) -> Response {
+    let Ok(scoped) = auth.resolve_for_headers(&headers).await else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant error");
+    };
+    let hash = match scoped.hash_password(body.password.0).await {
+        Ok(h) => h,
+        Err(err) => return auth_error_response(err),
+    };
+    let engine = scoped.engine();
+    let now = Timestamp::now_utc();
+    match engine
+        .call()
+        .sign_up(scoped.tenant_id(), &body.email, &hash, now)
+        .await
+    {
+        Ok(user) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "user": {
+                    "id": user.id.to_string(),
+                    "tenant_id": user.tenant_id.to_string(),
+                    "email": user.email,
+                }
+            })),
+        )
+            .into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
+async fn sign_in(
+    State(auth): State<AxumAuth>,
+    headers: HeaderMap,
+    Json(body): Json<CredentialsBody>,
+) -> Response {
+    let Ok(scoped) = auth.resolve_for_headers(&headers).await else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant error");
+    };
+    let engine = scoped.engine();
+    let now = Timestamp::now_utc();
+    let attempt = match engine
+        .call()
+        .begin_sign_in(scoped.tenant_id(), &body.email, now)
+        .await
+    {
+        Ok(a) => a,
+        Err(err) => return auth_error_response(err),
+    };
+    let stored = attempt.password_hash().to_owned();
+    let rehash = attempt.needs_rehash();
+    let raw_pw = body.password.0;
+    let checked =
+        tokio::task::spawn_blocking(move || -> Result<(bool, Option<String>), AuthError> {
+            let bytes = raw_pw.as_bytes();
+            if !verify_password(bytes, &stored).unwrap_or(false) {
+                return Ok((false, None));
+            }
+            let replacement = if rehash {
+                Some(hash_password(bytes)?)
+            } else {
+                None
+            };
+            Ok((true, replacement))
+        })
+        .await;
+
+    let (verified, replacement) = match checked {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => return auth_error_response(err),
+        Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    };
+    let outcome = if verified {
+        SignInOutcome::Verified {
+            replacement_hash: replacement.as_deref(),
+        }
+    } else {
+        SignInOutcome::Failed
+    };
+    match engine
+        .call()
+        .finish_sign_in(attempt, outcome, now)
+        .await
+        .map(IntoFinishedSignIn::into_finished_sign_in)
+    {
+        Ok(vaelx_auth::FinishedSignIn::Session(issued)) => {
+            let cookie = format_session_cookie(&scoped, issued.token().expose(), false);
+            let mut resp =
+                (StatusCode::OK, Json(json!({ "status": "authenticated" }))).into_response();
+            if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+            resp
+        }
+        Ok(vaelx_auth::FinishedSignIn::PendingToken(token)) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "mfa_required": true, "token": token.expose() })),
+        )
+            .into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
+async fn sign_out(State(auth): State<AxumAuth>, headers: HeaderMap) -> Response {
+    let Ok(scoped) = auth.resolve_for_headers(&headers).await else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant error");
+    };
+    if let Some(raw_cookie) = crate::extract_cookie(&headers, scoped.session_cookie_name()) {
+        let _ = scoped
+            .engine()
+            .call()
+            .sign_out(raw_cookie, Timestamp::now_utc())
+            .await;
+    }
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if let Ok(hv) = HeaderValue::from_str(&format_session_cookie(&scoped, "", true)) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn current_session(State(auth): State<AxumAuth>, headers: HeaderMap) -> Response {
+    let Ok(scoped) = auth.resolve_for_headers(&headers).await else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant error");
+    };
+    let Some(raw) = crate::extract_cookie(&headers, scoped.session_cookie_name()) else {
+        return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    match scoped
+        .engine()
+        .resolve_session_sliding(raw, Timestamp::now_utc())
+        .await
+    {
+        Ok((sess, extended)) if sess.tenant_id == scoped.tenant_id() => {
+            let mut resp = (
+                StatusCode::OK,
+                Json(json!({
+                    "session_id": sess.id.to_string(),
+                    "user_id": sess.user_id.to_string(),
+                    "tenant_id": sess.tenant_id.to_string(),
+                    "expires_at": sess.expires_at.unix_timestamp(),
+                })),
+            )
+                .into_response();
+            if extended
+                && let Ok(hv) = HeaderValue::from_str(&format_session_cookie(&scoped, raw, false))
+            {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+            resp
+        }
+        _ => fail(StatusCode::UNAUTHORIZED, "unauthorized"),
+    }
+}
+
+async fn create_api_key(
+    State(auth): State<AxumAuth>,
+    headers: HeaderMap,
+    Json(body): Json<CreateApiKeyBody>,
+) -> Response {
+    let Ok(scoped) = auth.resolve_for_headers(&headers).await else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant error");
+    };
+    let Some(raw_cookie) = crate::extract_cookie(&headers, scoped.session_cookie_name()) else {
+        return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let Ok(Some(caller)) = scoped.authenticate_session_cookie(raw_cookie).await else {
+        return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let Some(keys) = scoped.api_keys_client() else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "api keys disabled");
+    };
+    let now = Timestamp::now_utc();
+    let expires_at = match body.expires_at {
+        Some(raw) => {
+            let Ok(ts) = Timestamp::parse(&raw, &time::format_description::well_known::Rfc3339)
+            else {
+                return fail(StatusCode::BAD_REQUEST, "invalid expires_at timestamp");
+            };
+            ts
+        }
+        None => now + Duration::days(30),
+    };
+    let user = User {
+        id: caller.id,
+        tenant_id: scoped.tenant_id(),
+        email: String::new(),
+    };
+    match keys.issue(&user, body.scopes, expires_at, now).await {
+        Ok(secret) => {
+            (StatusCode::CREATED, Json(json!({ "key": secret.expose() }))).into_response()
+        }
+        Err(err) => auth_error_response(err),
+    }
+}
+
+async fn list_api_keys(State(auth): State<AxumAuth>, headers: HeaderMap) -> Response {
+    let Ok(scoped) = auth.resolve_for_headers(&headers).await else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant error");
+    };
+    let Some(raw_cookie) = crate::extract_cookie(&headers, scoped.session_cookie_name()) else {
+        return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let Ok(Some(caller)) = scoped.authenticate_session_cookie(raw_cookie).await else {
+        return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    match scoped.list_api_keys(caller.id).await {
+        Ok(items) => {
+            let rows: Vec<Value> = items
+                .into_iter()
+                .map(|item| {
+                    json!({
+                        "id": item.id.to_string(),
+                        "prefix": item.prefix,
+                        "name": item.name,
+                        "scopes": item.scopes,
+                        "expires_at": item.expires_at.map(Timestamp::unix_timestamp),
+                        "revoked_at": item.revoked_at.map(Timestamp::unix_timestamp),
+                        "created_at": item.created_at.unix_timestamp(),
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(json!({ "api_keys": rows }))).into_response()
+        }
+        Err(err) => auth_error_response(err),
+    }
+}
+
+async fn revoke_api_key(
+    State(auth): State<AxumAuth>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(scoped) = auth.resolve_for_headers(&headers).await else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant error");
+    };
+    let Ok(key_id) = Id::parse_str(&raw_id) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid key identifier");
+    };
+    let Some(raw_cookie) = crate::extract_cookie(&headers, scoped.session_cookie_name()) else {
+        return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let Ok(sess) = scoped
+        .engine()
+        .resolve_session(raw_cookie, Timestamp::now_utc())
+        .await
+    else {
+        return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    if sess.tenant_id != scoped.tenant_id() {
+        return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(keys) = scoped.api_keys_client() else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "api keys disabled");
+    };
+    match keys.revoke(&sess, key_id, Timestamp::now_utc()).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
+/// Returns an [`axum::Router`] exposing Vael Auth's core endpoints with relative paths.
+///
+/// Mount at `/` directly or behind `.nest("/auth", axum_auth_router(auth))`.
+pub fn axum_auth_router(auth: AxumAuth) -> Router {
+    Router::new()
+        .route("/sign-up", post(sign_up))
+        .route("/sign-in", post(sign_in))
+        .route("/sign-out", post(sign_out))
+        .route("/session", get(current_session))
+        .route("/api-keys", post(create_api_key).get(list_api_keys))
+        .route("/api-keys/{id}", delete(revoke_api_key))
+        .with_state(auth)
+}

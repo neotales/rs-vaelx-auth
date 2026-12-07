@@ -1,0 +1,42 @@
+[package]
+name = "vaelx-auth-store-mysql"
+description = "MySQL AuthStore adapter over neotales-dbapi for vaelx-auth"
+version = "0.0.0-alpha.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["mysql", "authentication", "dbapi", "migrations", "auth"]
+categories = ["authentication", "database"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+password = ["vaelx-auth-core/password"]
+session = ["vaelx-auth-core/session"]
+mfa = []
+social = ["vaelx-auth-core/social"]
+oidc = ["social", "vaelx-auth-core/oidc"]
+
+[dependencies]
+async-trait.workspace = true
+neotales-dbapi.workspace = true
+neotales-dbapi-mysql.workspace = true
+neotales-migration.workspace = true
+neotales-migration-mysql.workspace = true
+serde_json.workspace = true
+time = { workspace = true, features = ["macros"] }
+vaelx-auth-core.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }
+url.workspace = true
+vaelx-auth = { workspace = true, features = ["password", "session", "apikeys"] }
+vaelx-auth-store-mysql = { path = ".", version = "0.0.0-alpha.0", features = ["password", "session"] }
+
+[lints]
+workspace = true

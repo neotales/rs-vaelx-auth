@@ -1,0 +1,47 @@
+# Supply chain policy for rs-vaelx-auth.
+#
+# If this workspace needs an ignore, add it here with a reason and a delete
+# condition, and never as a way to make a red build green. `cargo audit` reads
+# no config file, so the same ignore must also be repeated in audit.yml as an
+# `--ignore` flag.
+
+[graph]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "transitive"
+ignore = [
+  # rustls-pemfile 2.2.0 is pulled transitively by neotales-dbapi-tls 0.0.0-alpha.3
+  # (behind postgres, mysql, and mariadb features in store adapters and laravel-auth);
+  # delete when neotales-dbapi-tls migrates to rustls-pki-types::pem::PemObject.
+  { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 is a transitive dependency of neotales-dbapi-tls 0.0.0-alpha.3 (postgres/mysql features); delete when neotales-dbapi-tls migrates to rustls-pki-types" },
+]
+
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

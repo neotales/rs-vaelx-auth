@@ -1,0 +1,46 @@
+[package]
+name = "vaelx-auth-store-sqlite"
+description = "SQLite AuthStore adapter over neotales-dbapi for vaelx-auth"
+version = "0.0.0-alpha.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["sqlite", "authentication", "dbapi", "migrations", "auth"]
+categories = ["authentication", "database"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+vaelx-auth-core.workspace = true
+neotales-dbapi.workspace = true
+neotales-dbapi-sqlite = { workspace = true, default-features = false }
+neotales-migration.workspace = true
+neotales-migration-sqlite = { workspace = true, default-features = false }
+async-trait.workspace = true
+serde_json.workspace = true
+time = { workspace = true, features = ["formatting", "macros", "parsing"] }
+
+[features]
+default = ["bundled"]
+bundled = ["neotales-dbapi-sqlite/bundled"]
+password = ["vaelx-auth-core/password"]
+session = ["vaelx-auth-core/session"]
+passkey = []
+mfa = []
+social = ["vaelx-auth-core/social"]
+oidc = ["social", "vaelx-auth-core/oidc"]
+
+[dev-dependencies]
+vaelx-auth = { workspace = true, features = ["apikeys", "email-signin", "mfa", "social"] }
+base64.workspace = true
+bcrypt = "0.19.3"
+tempfile.workspace = true
+tokio = { version = "1.47", features = ["macros", "rt-multi-thread", "time"] }
+uuid = { version = "1", features = ["v7"] }
+
+[lints]
+workspace = true

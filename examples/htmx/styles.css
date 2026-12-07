@@ -1,0 +1,156 @@
+:root {
+  color-scheme: dark;
+  --bg: #0c0a09;
+  --card: #1c1917;
+  --border: #292524;
+  --text: #f5f5f4;
+  --muted: #a8a29e;
+  --accent: #ea580c;
+  --danger: #b91c1c;
+  --amber: #f59e0b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.shell {
+  max-width: 42rem;
+  margin: 0 auto;
+  padding: 2.5rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+.top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 1rem;
+}
+
+h1, h2 {
+  margin: 0 0 0.35rem;
+}
+
+.muted {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.pill {
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fcd34d;
+  border-radius: 0.375rem;
+  padding: 0.2rem 0.5rem;
+  font-size: 0.75rem;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  padding: 1.25rem;
+  margin-bottom: 1rem;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 0.875rem;
+}
+
+input {
+  height: 2.25rem;
+  border-radius: 0.375rem;
+  border: 1px solid #44403c;
+  background: var(--bg);
+  color: var(--text);
+  padding: 0 0.75rem;
+}
+
+.row {
+  display: flex;
+  gap: 0.65rem;
+  align-items: center;
+}
+
+.row-between {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+button {
+  height: 2.25rem;
+  padding: 0 1rem;
+  border: none;
+  border-radius: 0.375rem;
+  background: var(--accent);
+  color: white;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+button[data-testid="btn-sign-in"],
+button[data-testid="btn-sign-out"] {
+  background: #292524;
+  border: 1px solid #44403c;
+}
+
+button[data-testid="btn-revoke-key"] {
+  background: var(--danger);
+  height: 1.9rem;
+  padding: 0 0.75rem;
+  font-size: 0.8rem;
+}
+
+.banner,
+.secret-box {
+  border: 1px solid #44403c;
+  background: #1c1917;
+  border-radius: 0.5rem;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+  font-size: 0.9rem;
+}
+
+.key-list {
+  list-style: none;
+  padding: 0;
+  margin: 0.75rem 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.key-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  padding: 0.5rem 0.75rem;
+}
+
+code {
+  color: var(--amber);
+}

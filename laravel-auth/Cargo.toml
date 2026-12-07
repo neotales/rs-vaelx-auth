@@ -1,0 +1,60 @@
+[package]
+name = "vaelx-laravel-auth"
+description = "Embeddable multi-tenant Vael Auth integration for Laravel Rust over neotales-dbapi"
+version = "0.0.0-alpha.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["laravel", "authentication", "rbac", "dbapi", "sessions"]
+categories = ["authentication", "web-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+async-trait.workspace = true
+laravel-rust.workspace = true
+neotales-dbapi.workspace = true
+neotales-migration.workspace = true
+vaelx-laravel-dbapi.workspace = true
+neotales-dbapi-postgres = { workspace = true, optional = true }
+neotales-dbapi-mysql = { workspace = true, optional = true }
+neotales-dbapi-mssql = { workspace = true, optional = true }
+vaelx-auth-core.workspace = true
+vaelx-auth.workspace = true
+vaelx-auth-store-sqlite = { workspace = true, optional = true }
+vaelx-auth-store-postgres = { workspace = true, optional = true }
+vaelx-auth-store-mysql = { workspace = true, optional = true }
+vaelx-auth-store-mssql = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+time = { workspace = true, features = ["formatting", "parsing"] }
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[features]
+default = ["sqlite", "password", "session", "apikeys"]
+sqlite = ["dep:vaelx-auth-store-sqlite", "vaelx-laravel-dbapi/sqlite"]
+postgres = ["dep:vaelx-auth-store-postgres", "dep:neotales-dbapi-postgres", "vaelx-laravel-dbapi/postgres"]
+mysql = ["dep:vaelx-auth-store-mysql", "dep:neotales-dbapi-mysql", "vaelx-laravel-dbapi/mysql"]
+mssql = ["dep:vaelx-auth-store-mssql", "dep:neotales-dbapi-mssql", "vaelx-laravel-dbapi/mssql"]
+password = ["vaelx-auth/password", "vaelx-auth-core/password"]
+session = ["vaelx-auth/session", "vaelx-auth-core/session"]
+apikeys = ["vaelx-auth/apikeys"]
+mfa = ["vaelx-auth/mfa"]
+email-signin = ["session", "vaelx-auth/email-signin"]
+passkey = ["session", "vaelx-auth/passkey"]
+social = ["session", "vaelx-auth/social", "vaelx-auth-core/social", "vaelx-auth-store-postgres?/social", "vaelx-auth-store-mysql?/social", "vaelx-auth-store-mssql?/social"]
+
+[dev-dependencies]
+base64.workspace = true
+tempfile.workspace = true
+tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

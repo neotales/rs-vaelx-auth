@@ -1,0 +1,25 @@
+[package]
+name = "vaelx-auth-verify"
+description = "Zero-database stateless EdDSA (Ed25519) JWT and JWKS verifier for OIDC tokens"
+version = "0.0.0-alpha.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["jwt", "jwks", "ed25519", "oidc", "authentication"]
+categories = ["authentication", "cryptography"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+
+[lints]
+workspace = true

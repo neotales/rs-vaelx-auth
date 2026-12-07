@@ -1,0 +1,32 @@
+[package]
+name = "vaelx-auth-e2e-laravel"
+description = "Non-shipping Laravel Rust E2E test harness serving vaelx-laravel-auth JSON, HTMX, and static UI examples"
+version = "0.0.0-alpha.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "vaelx-auth-e2e-laravel"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+laravel-rust.workspace = true
+serde = { workspace = true, optional = false }
+serde_json.workspace = true
+time = { workspace = true, features = ["formatting"] }
+tokio = { version = "1.47", features = ["fs", "macros", "net", "rt-multi-thread", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url.workspace = true
+vaelx-auth = { workspace = true, features = ["password", "session", "apikeys"] }
+vaelx-auth-core = { workspace = true, features = ["password", "session"] }
+vaelx-laravel-auth = { workspace = true, features = ["sqlite", "password", "session", "apikeys", "mfa", "email-signin"] }
+vaelx-laravel-dbapi = { workspace = true, features = ["sqlite"] }
+zeroize.workspace = true
+
+[lints]
+workspace = true

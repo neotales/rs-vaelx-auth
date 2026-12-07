@@ -1,0 +1,12 @@
+{
+  "name": "vaelx-auth-ui-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Playwright headless browser E2E suite testing all five UI examples against Axum and Laravel Rust backends",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.50.0"
+  }
+}

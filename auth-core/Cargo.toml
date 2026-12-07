@@ -1,0 +1,30 @@
+[package]
+name = "vaelx-auth-core"
+description = "I/O-independent multi-tenant authentication types and AuthStore traits"
+version = "0.0.0-alpha.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["authentication", "auth", "multi-tenant", "rbac", "oauth"]
+categories = ["authentication", "web-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+async-trait.workspace = true
+time.workspace = true
+uuid.workspace = true
+
+[features]
+default = []
+password = []
+session = []
+social = []
+oidc = ["social"]
+
+[lints]
+workspace = true

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Vael Auth · HTMX</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/htmx.min.js" defer></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="top">
+        <div>
+          <h1>Vael Auth Workbench</h1>
+          <p class="muted">HTMX 2 + Server HTML Fragments</p>
+        </div>
+        <span class="pill">No build step</span>
+      </header>
+
+      <div id="auth-panel" hx-get="/htmx/auth/state" hx-trigger="load" hx-swap="innerHTML">
+        <p class="muted">Loading authentication panel...</p>
+      </div>
+    </main>
+  </body>
+</html>

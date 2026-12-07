@@ -1,0 +1,53 @@
+[package]
+name = "vaelx-auth"
+description = "Embeddable multi-tenant authentication workflows (Argon2id, BLAKE3 sessions, MFA, Passkeys, API keys, RBAC)"
+version = "0.0.0-alpha.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["authentication", "argon2", "webauthn", "rbac", "mfa"]
+categories = ["authentication", "cryptography", "web-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+vaelx-auth-core.workspace = true
+argon2 = { version = "0.6", features = ["getrandom"], optional = true }
+base64.workspace = true
+bcrypt = { version = "0.19.3", optional = true }
+blake3 = "1"
+getrandom.workspace = true
+time.workspace = true
+tokio = { version = "1.47", features = ["sync"] }
+uuid = { version = "1", features = ["v7"] }
+zeroize.workspace = true
+aes-gcm = { workspace = true, optional = true }
+hmac = { version = "0.12", optional = true }
+sha1 = { version = "0.10", optional = true }
+subtle = { version = "2", optional = true }
+# `danger-allow-state-serialisation` is required: the ceremony state is persisted as JSON
+# between the begin and finish requests. The feature name is the crate's, not a local choice.
+webauthn-rs = { version = "=0.5.5", optional = true, features = ["danger-allow-state-serialisation"] }
+serde_json = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+[features]
+default = ["password", "session"]
+password = ["dep:argon2", "dep:bcrypt", "vaelx-auth-core/password"]
+session = ["vaelx-auth-core/session"]
+passkey = ["session", "dep:webauthn-rs", "dep:serde_json", "dep:url"]
+mfa = ["dep:aes-gcm", "dep:hmac", "dep:sha1", "dep:subtle"]
+apikeys = []
+email-signin = ["session"]
+social = ["session", "vaelx-auth-core/social"]
+oidc = ["social", "vaelx-auth-core/oidc"]
+
+[dev-dependencies]
+async-trait.workspace = true
+
+[lints]
+workspace = true
