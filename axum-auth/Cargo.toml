@@ -1,7 +1,7 @@
 [package]
 name = "vaelx-axum-auth"
 description = "Framework-agnostic Axum integration for vaelx-auth with zero laravel-rust dependency"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

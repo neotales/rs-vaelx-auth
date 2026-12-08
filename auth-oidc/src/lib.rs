@@ -2,7 +2,7 @@
 //! `OpenID` Connect 1.0 & OAuth 2.0 Identity Provider (`IdP`) engine for **Vaelspire**.
 //!
 //! Provides:
-//! - Rotating `EdDSA` (`Ed25519`) signing keys + RFC 7517 JWKS (`/.well-known/jwks.json`)
+//! - Rotating `ES384` (`P-384`) and `EdDSA` (`Ed25519`) signing keys + RFC 7517 JWKS (`/.well-known/jwks.json`)
 //! - OIDC Discovery metadata (`/.well-known/openid-configuration`)
 //! - Exact-match OAuth client registry (confidential + public PKCE clients)
 //! - Authorization Code + PKCE (`S256`) single-use grant flow
@@ -17,7 +17,8 @@ use std::fmt;
 use std::sync::RwLock;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signer as _, SigningKey};
+use p384::ecdsa::SigningKey as P384SigningKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -258,10 +259,31 @@ pub struct AuthorizeRequest {
     pub code_challenge_method: Option<String>,
 }
 
+/// JWS signing algorithm used for issued OIDC ID tokens and access tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SigningAlgorithm {
+    /// ECDSA over NIST P-384 with SHA-384 (`ES384`) — default for stronger classical headroom.
+    #[default]
+    Es384,
+    /// `EdDSA` over Curve25519 (`Ed25519`).
+    EdDsa,
+}
+
+impl SigningAlgorithm {
+    /// JWS / OIDC Discovery `"alg"` identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Es384 => "ES384",
+            Self::EdDsa => "EdDSA",
+        }
+    }
+}
+
 /// Standard RFC 6749 / OIDC token response payload.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TokenResponse {
-    /// Signed `EdDSA` access token.
+    /// Signed JWS access token (`ES384` by default, or `EdDSA`).
     pub access_token: String,
     /// Always `"Bearer"`.
     pub token_type: String,
@@ -269,7 +291,7 @@ pub struct TokenResponse {
     pub expires_in: i64,
     /// Granted space-delimited scopes.
     pub scope: String,
-    /// Signed `EdDSA` ID token (when `openid` scope is granted on interactive flows).
+    /// Signed JWS ID token (when `openid` scope is granted on interactive flows).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id_token: Option<String>,
     /// Opaque rotating refresh token (when `offline_access` scope + `RefreshToken` grant are active).
@@ -333,9 +355,15 @@ pub struct IntrospectionResponse {
     pub tenant_id: Option<String>,
 }
 
+enum ActiveSigningKey {
+    Es384(P384SigningKey),
+    Ed25519(SigningKey),
+}
+
 struct SigningKeyEntry {
+    alg: SigningAlgorithm,
     kid: String,
-    signing_key: SigningKey,
+    signing_key: ActiveSigningKey,
     jwk: Jwk,
 }
 
@@ -383,6 +411,8 @@ pub struct OidcProviderConfig {
     pub auth_code_ttl: Duration,
     /// Refresh token TTL (default: 14 days).
     pub refresh_token_ttl: Duration,
+    /// Active signing algorithm for newly minted keys and tokens (default: `ES384`).
+    pub signing_algorithm: SigningAlgorithm,
 }
 
 impl fmt::Debug for OidcProviderConfig {
@@ -393,6 +423,7 @@ impl fmt::Debug for OidcProviderConfig {
             .field("id_token_ttl", &self.id_token_ttl)
             .field("auth_code_ttl", &self.auth_code_ttl)
             .field("refresh_token_ttl", &self.refresh_token_ttl)
+            .field("signing_algorithm", &self.signing_algorithm)
             .finish_non_exhaustive()
     }
 }
@@ -409,7 +440,15 @@ impl OidcProviderConfig {
             id_token_ttl: Duration::minutes(15),
             auth_code_ttl: Duration::minutes(2),
             refresh_token_ttl: Duration::days(14),
+            signing_algorithm: SigningAlgorithm::Es384,
         }
+    }
+
+    /// Select the signing algorithm used for newly generated signing keys (`ES384` or `EdDSA`).
+    #[must_use]
+    pub const fn with_signing_algorithm(mut self, alg: SigningAlgorithm) -> Self {
+        self.signing_algorithm = alg;
+        self
     }
 }
 
@@ -428,12 +467,12 @@ impl fmt::Debug for OidcProvider {
 }
 
 impl OidcProvider {
-    /// Initialize a new `IdP` with a freshly generated `Ed25519` signing key.
+    /// Initialize a new `IdP` with a freshly generated signing key matching `config.signing_algorithm`.
     ///
     /// # Errors
     /// Returns [`OidcError::ServerError`] if OS randomness fails.
     pub fn new(config: OidcProviderConfig) -> Result<Self, OidcError> {
-        let initial = generate_signing_key()?;
+        let initial = generate_signing_key(config.signing_algorithm)?;
         Ok(Self {
             config,
             state: RwLock::new(ProviderState {
@@ -446,13 +485,25 @@ impl OidcProvider {
         })
     }
 
-    /// Rotate the active `Ed25519` signing key while retaining previous public keys in JWKS
-    /// so already-issued tokens remain verifiable until expiry.
+    /// Rotate the active signing key using `config.signing_algorithm` while retaining previous
+    /// public keys in JWKS so already-issued tokens remain verifiable until expiry.
     ///
     /// # Errors
     /// Returns [`OidcError::ServerError`] on RNG or lock failure.
     pub fn rotate_signing_key(&self) -> Result<String, OidcError> {
-        let next = generate_signing_key()?;
+        self.rotate_signing_key_with_algorithm(self.config.signing_algorithm)
+    }
+
+    /// Rotate the active signing key with an explicit [`SigningAlgorithm`] while retaining previous
+    /// public keys in JWKS for seamless cross-algorithm key rollover.
+    ///
+    /// # Errors
+    /// Returns [`OidcError::ServerError`] on RNG or lock failure.
+    pub fn rotate_signing_key_with_algorithm(
+        &self,
+        alg: SigningAlgorithm,
+    ) -> Result<String, OidcError> {
+        let next = generate_signing_key(alg)?;
         let kid = next.kid.clone();
         let mut guard = self.state.write().map_err(|_| OidcError::ServerError)?;
         guard.keys.insert(0, next);
@@ -465,6 +516,22 @@ impl OidcProvider {
     #[must_use]
     pub fn discovery(&self) -> DiscoveryDocument {
         let base = &self.config.issuer;
+        let algs = self.state.read().map_or_else(
+            |_| vec![self.config.signing_algorithm.as_str().to_owned()],
+            |guard| {
+                let mut seen = Vec::new();
+                for entry in &guard.keys {
+                    let alg = entry.alg.as_str().to_owned();
+                    if !seen.contains(&alg) {
+                        seen.push(alg);
+                    }
+                }
+                if seen.is_empty() {
+                    seen.push(self.config.signing_algorithm.as_str().to_owned());
+                }
+                seen
+            },
+        );
         DiscoveryDocument {
             issuer: base.clone(),
             authorization_endpoint: format!("{base}/oauth2/authorize"),
@@ -475,7 +542,7 @@ impl OidcProvider {
             revocation_endpoint: format!("{base}/oauth2/revoke"),
             response_types_supported: vec!["code".to_owned()],
             subject_types_supported: vec!["public".to_owned()],
-            id_token_signing_alg_values_supported: vec!["EdDSA".to_owned()],
+            id_token_signing_alg_values_supported: algs,
             grant_types_supported: vec![
                 "authorization_code".to_owned(),
                 "refresh_token".to_owned(),
@@ -1094,7 +1161,55 @@ impl OidcProvider {
     }
 }
 
-fn generate_signing_key() -> Result<SigningKeyEntry, OidcError> {
+fn generate_signing_key(alg: SigningAlgorithm) -> Result<SigningKeyEntry, OidcError> {
+    match alg {
+        SigningAlgorithm::Es384 => generate_es384_signing_key(),
+        SigningAlgorithm::EdDsa => generate_ed25519_signing_key(),
+    }
+}
+
+fn generate_es384_signing_key() -> Result<SigningKeyEntry, OidcError> {
+    let mut scalar = Zeroizing::new([0u8; 48]);
+    let mut signing_key = None;
+    for _ in 0..16 {
+        getrandom::fill(scalar.as_mut()).map_err(|_| OidcError::ServerError)?;
+        if let Ok(sk) = P384SigningKey::from_slice(scalar.as_ref()) {
+            signing_key = Some(sk);
+            break;
+        }
+    }
+    let signing_key = signing_key.ok_or(OidcError::ServerError)?;
+    let encoded = signing_key.verifying_key().to_sec1_point(false);
+    let point = encoded.as_bytes();
+    if point.len() != 97 {
+        return Err(OidcError::ServerError);
+    }
+    let x = URL_SAFE_NO_PAD.encode(&point[1..49]);
+    let y = URL_SAFE_NO_PAD.encode(&point[49..97]);
+    // RFC 7638 canonical JWK thumbprint for EC P-384 (keys sorted lexicographically: crv, kty, x, y).
+    let thumbprint_input = format!(r#"{{"crv":"P-384","kty":"EC","x":"{x}","y":"{y}"}}"#);
+    let digest = Sha256::digest(thumbprint_input.as_bytes());
+    let kid = URL_SAFE_NO_PAD.encode(&digest[..16]);
+
+    let jwk = Jwk {
+        kty: "EC".to_owned(),
+        crv: "P-384".to_owned(),
+        alg: Some("ES384".to_owned()),
+        key_use: Some("sig".to_owned()),
+        kid: kid.clone(),
+        x,
+        y: Some(y),
+    };
+
+    Ok(SigningKeyEntry {
+        alg: SigningAlgorithm::Es384,
+        kid,
+        signing_key: ActiveSigningKey::Es384(signing_key),
+        jwk,
+    })
+}
+
+fn generate_ed25519_signing_key() -> Result<SigningKeyEntry, OidcError> {
     let mut seed = Zeroizing::new([0u8; 32]);
     getrandom::fill(seed.as_mut()).map_err(|_| OidcError::ServerError)?;
     let signing_key = SigningKey::from_bytes(&seed);
@@ -1112,18 +1227,20 @@ fn generate_signing_key() -> Result<SigningKeyEntry, OidcError> {
         key_use: Some("sig".to_owned()),
         kid: kid.clone(),
         x,
+        y: None,
     };
 
     Ok(SigningKeyEntry {
+        alg: SigningAlgorithm::EdDsa,
         kid,
-        signing_key,
+        signing_key: ActiveSigningKey::Ed25519(signing_key),
         jwk,
     })
 }
 
 fn sign_jwt(entry: &SigningKeyEntry, claims: &VerifiedClaims) -> Result<String, OidcError> {
     let header = serde_json::json!({
-        "alg": "EdDSA",
+        "alg": entry.alg.as_str(),
         "typ": "JWT",
         "kid": entry.kid,
     });
@@ -1132,8 +1249,16 @@ fn sign_jwt(entry: &SigningKeyEntry, claims: &VerifiedClaims) -> Result<String, 
     let payload_b64 =
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).map_err(|_| OidcError::ServerError)?);
     let signing_input = format!("{header_b64}.{payload_b64}");
-    let sig = entry.signing_key.sign(signing_input.as_bytes());
-    let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+    let sig_b64 = match &entry.signing_key {
+        ActiveSigningKey::Es384(sk) => {
+            let sig: p384::ecdsa::Signature = sk.sign(signing_input.as_bytes());
+            URL_SAFE_NO_PAD.encode(sig.to_bytes())
+        }
+        ActiveSigningKey::Ed25519(sk) => {
+            let sig = sk.sign(signing_input.as_bytes());
+            URL_SAFE_NO_PAD.encode(sig.to_bytes())
+        }
+    };
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 

@@ -52,14 +52,14 @@ neotales-migration-mysql = "0.0.0-alpha.3"
 neotales-migration-mssql = "0.0.0-alpha.3"
 
 vaelx-auth-core = { path = "auth-core", version = "0.0.0-alpha.1" }
-vaelx-auth-verify = { path = "auth-verify", version = "0.0.0-alpha.1" }
-vaelx-auth = { path = "auth", version = "0.0.0-alpha.1" }
+vaelx-auth-verify = { path = "auth-verify", version = "0.0.0-alpha.2" }
+vaelx-auth = { path = "auth", version = "0.0.0-alpha.2" }
 vaelx-auth-store-sqlite = { path = "auth-store-sqlite", version = "0.0.0-alpha.1" }
 vaelx-auth-store-postgres = { path = "auth-store-postgres", version = "0.0.0-alpha.1" }
 vaelx-auth-store-mysql = { path = "auth-store-mysql", version = "0.0.0-alpha.1" }
 vaelx-auth-store-mssql = { path = "auth-store-mssql", version = "0.0.0-alpha.1" }
-vaelx-axum-auth = { path = "axum-auth", version = "0.0.0-alpha.1" }
-vaelx-laravel-auth = { path = "laravel-auth", version = "0.0.0-alpha.1" }
+vaelx-axum-auth = { path = "axum-auth", version = "0.0.0-alpha.2" }
+vaelx-laravel-auth = { path = "laravel-auth", version = "0.0.0-alpha.2" }
 
 aes-gcm = "0.11.1"
 async-trait = "0.1"
@@ -68,6 +68,7 @@ base64 = "0.22"
 ed25519-dalek = "3.0"
 getrandom = "0.4"
 http = "1"
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"

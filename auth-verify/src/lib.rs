@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Zero-database stateless `EdDSA` (`Ed25519`) JWT & JWKS verifier for **Vaelspire** tokens.
+//! Zero-database stateless `ES384` (`P-384`) and `EdDSA` (`Ed25519`) JWT & JWKS verifier for **Vaelspire** tokens.
 //!
 //! Embed this crate in **Vaelsgard** or any Rust service to verify Vaelspire OIDC ID tokens
 //! and access tokens locally with zero per-request network round-trips.
@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
+use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -19,11 +20,11 @@ pub enum VerifyError {
     MalformedToken,
     /// Base64url or JSON decoding of header or claims failed.
     InvalidEncoding,
-    /// Algorithm was not `EdDSA` or `kid` was missing.
+    /// Algorithm was not `ES384` / `EdDSA` or `kid` was missing.
     UnsupportedHeader,
     /// No public key in the JWKS matched the token's `kid`.
     UnknownKey,
-    /// `Ed25519` signature verification failed.
+    /// JWS signature verification failed.
     InvalidSignature,
     /// Token `exp` is at or before `now` (minus configured clock skew).
     Expired,
@@ -33,7 +34,7 @@ pub enum VerifyError {
     IssuerMismatch,
     /// Token `aud` did not contain the expected audience.
     AudienceMismatch,
-    /// JWKS JSON contained an invalid `Ed25519` key.
+    /// JWKS JSON contained an invalid `P-384` or `Ed25519` key.
     InvalidJwk,
 }
 
@@ -44,26 +45,26 @@ impl fmt::Display for VerifyError {
             Self::InvalidEncoding => f.write_str("invalid JWT base64url or JSON encoding"),
             Self::UnsupportedHeader => f.write_str("unsupported JWT header or algorithm"),
             Self::UnknownKey => f.write_str("signing key id not found in JWKS"),
-            Self::InvalidSignature => f.write_str("JWT EdDSA signature verification failed"),
+            Self::InvalidSignature => f.write_str("JWT signature verification failed"),
             Self::Expired => f.write_str("JWT has expired"),
             Self::NotYetValid => f.write_str("JWT is not yet valid"),
             Self::IssuerMismatch => f.write_str("JWT issuer does not match"),
             Self::AudienceMismatch => f.write_str("JWT audience does not match"),
-            Self::InvalidJwk => f.write_str("invalid Ed25519 JWK entry"),
+            Self::InvalidJwk => f.write_str("invalid JWK entry"),
         }
     }
 }
 
 impl std::error::Error for VerifyError {}
 
-/// Single RFC 7517 OKP (`Ed25519`) public JSON Web Key.
+/// Single RFC 7517 public JSON Web Key (`EC` `P-384` or `OKP` `Ed25519`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Jwk {
-    /// Key type (must be `"OKP"`).
+    /// Key type (`"EC"` or `"OKP"`).
     pub kty: String,
-    /// Curve name (must be `"Ed25519"`).
+    /// Curve name (`"P-384"` or `"Ed25519"`).
     pub crv: String,
-    /// Algorithm (`"EdDSA"`).
+    /// Algorithm (`"ES384"` or `"EdDSA"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alg: Option<String>,
     /// Key use (`"sig"`).
@@ -71,8 +72,11 @@ pub struct Jwk {
     pub key_use: Option<String>,
     /// Key identifier matched against JWT `kid` header.
     pub kid: String,
-    /// Base64url-encoded 32-byte `Ed25519` public key.
+    /// Base64url-encoded public key X coordinate (48-byte `P-384` X or 32-byte `Ed25519` key).
     pub x: String,
+    /// Base64url-encoded 48-byte public key Y coordinate (required for `EC` `P-384`, omitted for `OKP`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<String>,
 }
 
 /// RFC 7517 JSON Web Key Set.
@@ -161,10 +165,16 @@ struct JwtHeader {
     kid: Option<String>,
 }
 
-/// Stateless `EdDSA` JWT verifier backed by an in-memory JWKS key map.
+#[derive(Debug, Clone)]
+enum PublicSigningKey {
+    Es384(P384VerifyingKey),
+    Ed25519(VerifyingKey),
+}
+
+/// Stateless `ES384` / `EdDSA` JWT verifier backed by an in-memory JWKS key map.
 #[derive(Debug, Clone)]
 pub struct TokenVerifier {
-    keys: HashMap<String, VerifyingKey>,
+    keys: HashMap<String, PublicSigningKey>,
     expected_issuer: Option<String>,
     expected_audience: Option<String>,
     clock_skew_secs: i64,
@@ -174,19 +184,42 @@ impl TokenVerifier {
     /// Build a verifier from an RFC 7517 [`Jwks`].
     ///
     /// # Errors
-    /// Returns [`VerifyError::InvalidJwk`] if any `Ed25519` JWK entry cannot be decoded.
+    /// Returns [`VerifyError::InvalidJwk`] if any `P-384` or `Ed25519` JWK entry cannot be decoded.
     pub fn from_jwks(jwks: &Jwks) -> Result<Self, VerifyError> {
         let mut keys = HashMap::with_capacity(jwks.keys.len());
         for jwk in &jwks.keys {
-            if jwk.kty != "OKP" || jwk.crv != "Ed25519" {
-                continue;
-            }
-            let raw = URL_SAFE_NO_PAD
-                .decode(jwk.x.as_bytes())
-                .map_err(|_| VerifyError::InvalidJwk)?;
-            let key_bytes: [u8; 32] = raw.try_into().map_err(|_| VerifyError::InvalidJwk)?;
-            let vk = VerifyingKey::from_bytes(&key_bytes).map_err(|_| VerifyError::InvalidJwk)?;
-            keys.insert(jwk.kid.clone(), vk);
+            let parsed = match (jwk.kty.as_str(), jwk.crv.as_str()) {
+                ("EC", "P-384") => {
+                    let x = URL_SAFE_NO_PAD
+                        .decode(jwk.x.as_bytes())
+                        .map_err(|_| VerifyError::InvalidJwk)?;
+                    let y_b64 = jwk.y.as_deref().ok_or(VerifyError::InvalidJwk)?;
+                    let y = URL_SAFE_NO_PAD
+                        .decode(y_b64.as_bytes())
+                        .map_err(|_| VerifyError::InvalidJwk)?;
+                    let x_bytes: [u8; 48] = x.try_into().map_err(|_| VerifyError::InvalidJwk)?;
+                    let y_bytes: [u8; 48] = y.try_into().map_err(|_| VerifyError::InvalidJwk)?;
+                    let mut point = [0u8; 97];
+                    point[0] = 0x04;
+                    point[1..49].copy_from_slice(&x_bytes);
+                    point[49..97].copy_from_slice(&y_bytes);
+                    let vk = P384VerifyingKey::from_sec1_bytes(&point)
+                        .map_err(|_| VerifyError::InvalidJwk)?;
+                    PublicSigningKey::Es384(vk)
+                }
+                ("OKP", "Ed25519") => {
+                    let raw = URL_SAFE_NO_PAD
+                        .decode(jwk.x.as_bytes())
+                        .map_err(|_| VerifyError::InvalidJwk)?;
+                    let key_bytes: [u8; 32] =
+                        raw.try_into().map_err(|_| VerifyError::InvalidJwk)?;
+                    let vk = VerifyingKey::from_bytes(&key_bytes)
+                        .map_err(|_| VerifyError::InvalidJwk)?;
+                    PublicSigningKey::Ed25519(vk)
+                }
+                _ => continue,
+            };
+            keys.insert(jwk.kid.clone(), parsed);
         }
         Ok(Self {
             keys,
@@ -249,7 +282,7 @@ impl TokenVerifier {
         let header: JwtHeader =
             serde_json::from_slice(&header_bytes).map_err(|_| VerifyError::InvalidEncoding)?;
 
-        if header.alg != "EdDSA" {
+        if header.alg != "ES384" && header.alg != "EdDSA" {
             return Err(VerifyError::UnsupportedHeader);
         }
         let kid = header.kid.ok_or(VerifyError::UnsupportedHeader)?;
@@ -258,15 +291,28 @@ impl TokenVerifier {
         let sig_bytes = URL_SAFE_NO_PAD
             .decode(sig_b64.as_bytes())
             .map_err(|_| VerifyError::InvalidEncoding)?;
-        let sig_arr: [u8; 64] = sig_bytes
-            .try_into()
-            .map_err(|_| VerifyError::InvalidSignature)?;
-        let signature = Signature::from_bytes(&sig_arr);
-
         let signing_input = format!("{header_b64}.{payload_b64}");
-        verifying_key
-            .verify(signing_input.as_bytes(), &signature)
-            .map_err(|_| VerifyError::InvalidSignature)?;
+
+        match (header.alg.as_str(), verifying_key) {
+            ("ES384", PublicSigningKey::Es384(vk)) => {
+                if sig_bytes.len() != 96 {
+                    return Err(VerifyError::InvalidSignature);
+                }
+                let sig = P384Signature::from_slice(&sig_bytes)
+                    .map_err(|_| VerifyError::InvalidSignature)?;
+                vk.verify(signing_input.as_bytes(), &sig)
+                    .map_err(|_| VerifyError::InvalidSignature)?;
+            }
+            ("EdDSA", PublicSigningKey::Ed25519(vk)) => {
+                let sig_arr: [u8; 64] = sig_bytes
+                    .try_into()
+                    .map_err(|_| VerifyError::InvalidSignature)?;
+                let signature = Signature::from_bytes(&sig_arr);
+                vk.verify(signing_input.as_bytes(), &signature)
+                    .map_err(|_| VerifyError::InvalidSignature)?;
+            }
+            _ => return Err(VerifyError::UnsupportedHeader),
+        }
 
         let payload_bytes = URL_SAFE_NO_PAD
             .decode(payload_b64.as_bytes())
@@ -293,5 +339,112 @@ impl TokenVerifier {
         }
 
         Ok(claims)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use p384::ecdsa::SigningKey as P384SigningKey;
+
+    use super::*;
+
+    fn sample_claims(now: OffsetDateTime) -> VerifiedClaims {
+        let ts = now.unix_timestamp();
+        VerifiedClaims {
+            iss: "https://auth.example.test".to_owned(),
+            sub: "user-1".to_owned(),
+            aud: Audience::Single("vaelsgard".to_owned()),
+            exp: ts + 300,
+            iat: ts,
+            jti: None,
+            nonce: None,
+            email: Some("ada@example.test".to_owned()),
+            tenant_id: None,
+            scope: Some("openid".to_owned()),
+            client_id: None,
+            token_use: Some("id".to_owned()),
+        }
+    }
+
+    #[test]
+    fn verifies_es384_eddsa_mixed_jwks_and_rejects_confusion() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        let p384_sk = P384SigningKey::from_slice(&[7u8; 48]).expect("p384 key");
+        let p384_pt = p384_sk.verifying_key().to_sec1_point(false);
+        let p384_bytes = p384_pt.as_bytes();
+        let p384_jwk = Jwk {
+            kty: "EC".to_owned(),
+            crv: "P-384".to_owned(),
+            alg: Some("ES384".to_owned()),
+            key_use: Some("sig".to_owned()),
+            kid: "kid-p384".to_owned(),
+            x: URL_SAFE_NO_PAD.encode(&p384_bytes[1..49]),
+            y: Some(URL_SAFE_NO_PAD.encode(&p384_bytes[49..97])),
+        };
+
+        let ed_sk = SigningKey::from_bytes(&[9u8; 32]);
+        let ed_jwk = Jwk {
+            kty: "OKP".to_owned(),
+            crv: "Ed25519".to_owned(),
+            alg: Some("EdDSA".to_owned()),
+            key_use: Some("sig".to_owned()),
+            kid: "kid-ed".to_owned(),
+            x: URL_SAFE_NO_PAD.encode(ed_sk.verifying_key().as_bytes()),
+            y: None,
+        };
+
+        let verifier = TokenVerifier::from_jwks(&Jwks {
+            keys: vec![p384_jwk, ed_jwk],
+        })
+        .expect("verifier")
+        .require_issuer("https://auth.example.test")
+        .require_audience("vaelsgard");
+
+        let claims = sample_claims(now);
+        let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+
+        let hdr_es384 = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES384","typ":"JWT","kid":"kid-p384"}"#);
+        let input_es384 = format!("{hdr_es384}.{payload_b64}");
+        let sig_es384: P384Signature = p384_sk.sign(input_es384.as_bytes());
+        let jwt_es384 = format!(
+            "{input_es384}.{}",
+            URL_SAFE_NO_PAD.encode(sig_es384.to_bytes())
+        );
+        assert_eq!(verifier.verify(&jwt_es384, now).unwrap().sub, "user-1");
+
+        let hdr_ed = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT","kid":"kid-ed"}"#);
+        let input_ed = format!("{hdr_ed}.{payload_b64}");
+        let sig_ed = ed_sk.sign(input_ed.as_bytes());
+        let jwt_ed = format!("{input_ed}.{}", URL_SAFE_NO_PAD.encode(sig_ed.to_bytes()));
+        assert_eq!(verifier.verify(&jwt_ed, now).unwrap().sub, "user-1");
+
+        // Algorithm confusion (ES384 header targeting Ed25519 kid) must be rejected.
+        let hdr_confused = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES384","typ":"JWT","kid":"kid-ed"}"#);
+        let confused_jwt = format!(
+            "{hdr_confused}.{payload_b64}.{}",
+            URL_SAFE_NO_PAD.encode(sig_es384.to_bytes())
+        );
+        assert_eq!(
+            verifier.verify(&confused_jwt, now).unwrap_err(),
+            VerifyError::UnsupportedHeader
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_p384_jwk_coordinates() {
+        let bad = Jwk {
+            kty: "EC".to_owned(),
+            crv: "P-384".to_owned(),
+            alg: Some("ES384".to_owned()),
+            key_use: Some("sig".to_owned()),
+            kid: "bad".to_owned(),
+            x: URL_SAFE_NO_PAD.encode([1u8; 32]),
+            y: Some(URL_SAFE_NO_PAD.encode([2u8; 48])),
+        };
+        assert_eq!(
+            TokenVerifier::from_jwks(&Jwks { keys: vec![bad] }).unwrap_err(),
+            VerifyError::InvalidJwk
+        );
     }
 }

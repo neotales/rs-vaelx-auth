@@ -58,7 +58,7 @@ impl<S: AuthStore> Auth<'_, S> {
             let (response, state) = webauthn
                 .start_passkey_registration(user, &user.to_string(), &user.to_string(), exclude)
                 .map_err(|_| AuthError::Unauthorized)?;
-            let challenge = response.public_key.challenge.as_ref().to_vec();
+            let challenge = response.public_key.challenge.clone();
             let ceremony = serde_json::to_string(&state).map_err(|_| AuthError::Store)?;
             let response = serde_json::to_value(response).map_err(|_| AuthError::Store)?;
             (challenge, ceremony, response)
@@ -216,7 +216,7 @@ impl<S: AuthStore> Auth<'_, S> {
             let (response, state) = webauthn
                 .start_passkey_authentication(&passkeys)
                 .map_err(|_| AuthError::Unauthorized)?;
-            let challenge = response.public_key.challenge.as_ref().to_vec();
+            let challenge = response.public_key.challenge.clone();
             let ceremony = serde_json::to_string(&state).map_err(|_| AuthError::Store)?;
             let response = serde_json::to_value(response).map_err(|_| AuthError::Store)?;
             (challenge, ceremony, response)
@@ -292,7 +292,7 @@ impl<S: AuthStore> Auth<'_, S> {
                 .into_iter()
                 .find_map(|record| {
                     let passkey: Passkey = serde_json::from_slice(&record.public_key).ok()?;
-                    (passkey.cred_id().as_ref() == result.cred_id().as_ref()).then_some(passkey)
+                    (passkey.cred_id().as_slice() == result.cred_id().as_slice()).then_some(passkey)
                 })
                 .ok_or(AuthError::Unauthorized)?;
             if stored.update_credential(&result).is_none() {
@@ -429,7 +429,7 @@ fn exclude_ids(records: &[PasskeyRecord]) -> Option<Vec<webauthn_rs::prelude::Cr
     Some(
         records
             .iter()
-            .map(|record| record.credential_id.clone().into())
+            .map(|record| record.credential_id.clone())
             .collect(),
     )
 }
@@ -443,7 +443,7 @@ fn deserialize_passkeys(records: &[PasskeyRecord]) -> Result<Vec<Passkey>, AuthE
 
 fn record_of(passkey: &Passkey, sign_count: i64) -> Result<PasskeyRecord, AuthError> {
     Ok(PasskeyRecord {
-        credential_id: passkey.cred_id().as_ref().to_vec(),
+        credential_id: passkey.cred_id().clone(),
         public_key: serde_json::to_vec(passkey).map_err(|_| AuthError::Store)?,
         sign_count,
     })

@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use vaelx_auth_core::{Id, Timestamp};
 use vaelx_auth_oidc::{
     AuthorizeRequest, AuthorizeSubject, GrantType, OidcError, OidcProvider, OidcProviderConfig,
-    RegisterClientInput,
+    RegisterClientInput, SigningAlgorithm,
 };
 use vaelx_auth_verify::TokenVerifier;
 
@@ -26,14 +26,17 @@ fn full_oidc_pkce_refresh_rotation_revocation_and_stateless_verify() {
     ))
     .expect("idp");
 
-    // 1. Discovery & JWKS
+    // 1. Discovery & JWKS (defaults to ES384 / P-384)
     let disc = idp.discovery();
     assert_eq!(disc.issuer, "https://auth.vaelspire.test");
-    assert_eq!(disc.id_token_signing_alg_values_supported, vec!["EdDSA"]);
+    assert_eq!(disc.id_token_signing_alg_values_supported, vec!["ES384"]);
     assert_eq!(disc.code_challenge_methods_supported, vec!["S256"]);
 
     let jwks = idp.jwks().expect("jwks");
     assert_eq!(jwks.keys.len(), 1);
+    assert_eq!(jwks.keys[0].kty, "EC");
+    assert_eq!(jwks.keys[0].crv, "P-384");
+    assert_eq!(jwks.keys[0].alg.as_deref(), Some("ES384"));
     let verifier = TokenVerifier::from_jwks(&jwks)
         .expect("verifier")
         .require_issuer("https://auth.vaelspire.test")
@@ -214,5 +217,72 @@ fn full_oidc_pkce_refresh_rotation_revocation_and_stateless_verify() {
         idp.exchange_client_credentials("vaelsgard", secret.as_str(), Some("vault:admin"), now)
             .unwrap_err(),
         OidcError::InvalidScope
+    );
+}
+
+#[test]
+fn explicit_eddsa_and_cross_algorithm_rotation_to_es384_remain_verifiable() {
+    let now = Timestamp::now_utc();
+    let idp = OidcProvider::new(
+        OidcProviderConfig::new("https://auth.vaelspire.test", [9u8; 32])
+            .with_signing_algorithm(SigningAlgorithm::EdDsa),
+    )
+    .expect("idp");
+    assert_eq!(
+        idp.discovery().id_token_signing_alg_values_supported,
+        vec!["EdDSA"]
+    );
+
+    let reg = idp
+        .register_client(RegisterClientInput {
+            client_id: "vaelsgard".to_owned(),
+            name: "Vaelsgard".to_owned(),
+            tenant_id: Id::now_v7(),
+            redirect_uris: vec![],
+            allowed_scopes: vec!["vault:read".to_owned()],
+            grant_types: vec![GrantType::ClientCredentials],
+            confidential: true,
+        })
+        .expect("reg");
+    let secret = reg.client_secret.expect("secret");
+
+    let eddsa_tok = idp
+        .exchange_client_credentials("vaelsgard", secret.as_str(), Some("vault:read"), now)
+        .expect("eddsa tok");
+
+    let new_kid = idp
+        .rotate_signing_key_with_algorithm(SigningAlgorithm::Es384)
+        .expect("rotate to es384");
+    assert_eq!(
+        idp.discovery().id_token_signing_alg_values_supported,
+        vec!["ES384", "EdDSA"]
+    );
+
+    let es384_tok = idp
+        .exchange_client_credentials("vaelsgard", secret.as_str(), Some("vault:read"), now)
+        .expect("es384 tok");
+    let jwks = idp.jwks().expect("jwks");
+    assert_eq!(jwks.keys[0].kid, new_kid);
+    assert_eq!(jwks.keys[0].alg.as_deref(), Some("ES384"));
+
+    let verifier = TokenVerifier::from_jwks(&jwks)
+        .expect("verifier")
+        .require_issuer("https://auth.vaelspire.test")
+        .require_audience("vaelsgard");
+    assert_eq!(
+        verifier
+            .verify(&eddsa_tok.access_token, now)
+            .unwrap()
+            .client_id
+            .as_deref(),
+        Some("vaelsgard")
+    );
+    assert_eq!(
+        verifier
+            .verify(&es384_tok.access_token, now)
+            .unwrap()
+            .client_id
+            .as_deref(),
+        Some("vaelsgard")
     );
 }

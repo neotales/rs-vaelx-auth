@@ -1,7 +1,7 @@
 [package]
 name = "vaelx-auth"
 description = "Embeddable multi-tenant authentication workflows (Argon2id, BLAKE3 sessions, MFA, Passkeys, API keys, RBAC)"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -31,7 +31,7 @@ sha1 = { version = "0.10", optional = true }
 subtle = { version = "2", optional = true }
 # `danger-allow-state-serialisation` is required: the ceremony state is persisted as JSON
 # between the begin and finish requests. The feature name is the crate's, not a local choice.
-webauthn-rs = { version = "=0.5.5", optional = true, features = ["danger-allow-state-serialisation"] }
+webauthn-rs = { version = "0.6.2", optional = true, features = ["danger-allow-state-serialisation"] }
 serde_json.workspace = true
 url = { workspace = true, optional = true }
 
