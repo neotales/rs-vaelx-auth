@@ -1,7 +1,7 @@
 [package]
 name = "vaelx-auth-store-mysql"
 description = "MySQL AuthStore adapter over neotales-dbapi for vaelx-auth"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

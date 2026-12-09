@@ -38,28 +38,28 @@ repository = "https://github.com/neotales/rs-vaelx-auth"
 
 [workspace.dependencies]
 laravel-rust = { version = "=0.2.0", default-features = false }
-vaelx-laravel-dbapi = "0.0.0-alpha.1"
+vaelx-laravel-dbapi = "0.0.0-alpha.2"
 
-neotales-dbapi = "0.0.0-alpha.3"
-neotales-dbapi-sqlite = "0.0.0-alpha.3"
-neotales-dbapi-postgres = "0.0.0-alpha.3"
-neotales-dbapi-mysql = "0.0.0-alpha.3"
-neotales-dbapi-mssql = "0.0.0-alpha.3"
-neotales-migration = "0.0.0-alpha.3"
-neotales-migration-sqlite = "0.0.0-alpha.3"
-neotales-migration-postgres = "0.0.0-alpha.3"
-neotales-migration-mysql = "0.0.0-alpha.3"
-neotales-migration-mssql = "0.0.0-alpha.3"
+neotales-dbapi = "0.0.0-alpha.4"
+neotales-dbapi-sqlite = "0.0.0-alpha.4"
+neotales-dbapi-postgres = "0.0.0-alpha.4"
+neotales-dbapi-mysql = "0.0.0-alpha.4"
+neotales-dbapi-mssql = "0.0.0-alpha.4"
+neotales-migration = "0.0.0-alpha.4"
+neotales-migration-sqlite = "0.0.0-alpha.4"
+neotales-migration-postgres = "0.0.0-alpha.4"
+neotales-migration-mysql = "0.0.0-alpha.4"
+neotales-migration-mssql = "0.0.0-alpha.4"
 
-vaelx-auth-core = { path = "auth-core", version = "0.0.0-alpha.1" }
-vaelx-auth-verify = { path = "auth-verify", version = "0.0.0-alpha.2" }
-vaelx-auth = { path = "auth", version = "0.0.0-alpha.2" }
-vaelx-auth-store-sqlite = { path = "auth-store-sqlite", version = "0.0.0-alpha.1" }
-vaelx-auth-store-postgres = { path = "auth-store-postgres", version = "0.0.0-alpha.1" }
-vaelx-auth-store-mysql = { path = "auth-store-mysql", version = "0.0.0-alpha.1" }
-vaelx-auth-store-mssql = { path = "auth-store-mssql", version = "0.0.0-alpha.1" }
-vaelx-axum-auth = { path = "axum-auth", version = "0.0.0-alpha.2" }
-vaelx-laravel-auth = { path = "laravel-auth", version = "0.0.0-alpha.2" }
+vaelx-auth-core = { path = "auth-core", version = "0.0.0-alpha.3" }
+vaelx-auth-verify = { path = "auth-verify", version = "0.0.0-alpha.3" }
+vaelx-auth = { path = "auth", version = "0.0.0-alpha.3" }
+vaelx-auth-store-sqlite = { path = "auth-store-sqlite", version = "0.0.0-alpha.3" }
+vaelx-auth-store-postgres = { path = "auth-store-postgres", version = "0.0.0-alpha.3" }
+vaelx-auth-store-mysql = { path = "auth-store-mysql", version = "0.0.0-alpha.3" }
+vaelx-auth-store-mssql = { path = "auth-store-mssql", version = "0.0.0-alpha.3" }
+vaelx-axum-auth = { path = "axum-auth", version = "0.0.0-alpha.3" }
+vaelx-laravel-auth = { path = "laravel-auth", version = "0.0.0-alpha.3" }
 
 aes-gcm = "0.11.1"
 async-trait = "0.1"
