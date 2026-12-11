@@ -32,19 +32,10 @@ jobs:
         with:
           cache-key: release
 
-      - name: Verify e2e apps are non-publishing
-        run: |
-          python3 - <<'PY'
-          import sys
-          import tomllib
+      - uses: ./.github/actions/setup-vjs
 
-          for path in ("e2e-axum/Cargo.toml", "e2e-laravel/Cargo.toml"):
-              with open(path, "rb") as handle:
-                  pkg = tomllib.load(handle)["package"]
-              if pkg.get("publish") is not False:
-                  sys.exit(f"{path} must declare publish = false")
-          print("verified e2e-axum and e2e-laravel have publish = false")
-          PY
+      - name: Verify e2e apps are non-publishing
+        run: vjs .github/scripts/check-e2e-non-publishing.vts
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -72,58 +63,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Compare the tag with all ten shippable manifests
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os
-          import sys
-          import tomllib
-
-          manifests = {
-              "vaelx-auth-core": "auth-core/Cargo.toml",
-              "vaelx-auth-verify": "auth-verify/Cargo.toml",
-              "vaelx-auth": "auth/Cargo.toml",
-              "vaelx-auth-oidc": "auth-oidc/Cargo.toml",
-              "vaelx-auth-store-sqlite": "auth-store-sqlite/Cargo.toml",
-              "vaelx-auth-store-postgres": "auth-store-postgres/Cargo.toml",
-              "vaelx-auth-store-mysql": "auth-store-mysql/Cargo.toml",
-              "vaelx-auth-store-mssql": "auth-store-mssql/Cargo.toml",
-              "vaelx-axum-auth": "axum-auth/Cargo.toml",
-              "vaelx-laravel-auth": "laravel-auth/Cargo.toml",
-          }
-
-          versions = {}
-          for name, path in manifests.items():
-              with open(path, "rb") as handle:
-                  package = tomllib.load(handle).get("package")
-              if not isinstance(package, dict):
-                  sys.exit(f"{path} has no [package] table")
-              version = package.get("version")
-              if not isinstance(version, str):
-                  sys.exit(
-                      f"{path} [package] version is not a literal string. "
-                      "Each crate must carry the published version."
-                  )
-              versions[name] = version
-
-          tag = os.environ["TAG"]
-          print(f"tag: {tag}")
-          for name, version in versions.items():
-              print(f"{name}: {version}")
-
-          distinct = set(versions.values())
-          if len(distinct) != 1:
-              print(f"::error::the crates carry different versions: {versions}")
-              sys.exit(1)
-
-          expected = f"v{distinct.pop()}"
-          if tag != expected:
-              print(f"::error::tag {tag} does not match {expected}")
-              sys.exit(1)
-          PY
+        run: vjs .github/scripts/check-release-tag.vts
 
   publish:
     name: publish to crates.io
@@ -141,6 +86,8 @@ jobs:
         with:
           cache-key: release-publish
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Exchange the OIDC token for a crates.io token
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
@@ -152,15 +99,7 @@ jobs:
           set -euo pipefail
 
           version_of() {
-            python3 - "$1" <<'PY'
-          import sys
-          import tomllib
-          with open(sys.argv[1], "rb") as handle:
-              version = tomllib.load(handle)["package"]["version"]
-          if not isinstance(version, str):
-              raise SystemExit(f"{sys.argv[1]} version is not a string")
-          print(version)
-          PY
+            MANIFEST_PATH="$1" vjs .github/scripts/manifest-version.vts
           }
 
           registry_has() {
