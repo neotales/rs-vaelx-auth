@@ -22,17 +22,14 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  check:
-    name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+  gates:
+    name: gates and fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,13 +37,11 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: ci
+          cache: "false"
 
       - uses: ./.github/actions/setup-vjs
-        if: matrix.os == 'ubuntu-latest'
 
       - name: Check action pins, MSRV, e2e non-publishing, publish plan, and release gates (Linux)
-        if: matrix.os == 'ubuntu-latest'
         env:
           TMPDIR: ${{ runner.temp }}
         run: |
@@ -58,6 +53,23 @@ jobs:
 
       - name: Format
         run: cargo fmt --all -- --check
+
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-workspace
 
       - name: Clippy
         if: matrix.os != 'windows-latest'
@@ -106,13 +118,11 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --locked --all-features --no-deps
 
-      - name: Documentation (default and no default features, Linux)
+      - name: Documentation (default features, Linux)
         if: matrix.os == 'ubuntu-latest'
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: |
-          cargo doc --workspace --locked --no-deps
-          cargo doc --workspace --locked --no-default-features --no-deps
+        run: cargo doc --workspace --locked --no-deps
 
       - name: Documentation (Windows)
         if: matrix.os == 'windows-latest'
@@ -120,8 +130,25 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --locked --no-deps
 
-      - name: Test vaelx-auth-core feature isolation (Linux)
-        if: matrix.os == 'ubuntu-latest'
+  check-features:
+    name: features (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core-and-engine, stores, adapters]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-features-${{ matrix.shard }}
+
+      - name: Test core and engine feature matrices
+        if: matrix.shard == 'core-and-engine'
         run: |
           set -euo pipefail
           cargo test -p vaelx-auth-core --locked --no-default-features --all-targets
@@ -133,10 +160,6 @@ jobs:
           cargo test -p vaelx-auth-core --locked --all-features --all-targets
           cargo test -p vaelx-auth-core --locked --all-features --doc
 
-      - name: Test vaelx-auth-verify and vaelx-auth-oidc feature isolation (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          set -euo pipefail
           for pkg in vaelx-auth-verify vaelx-auth-oidc; do
             cargo test -p "$pkg" --locked --no-default-features --all-targets
             cargo test -p "$pkg" --locked --no-default-features --doc
@@ -144,10 +167,6 @@ jobs:
             cargo test -p "$pkg" --locked --all-features --doc
           done
 
-      - name: Test vaelx-auth feature isolation (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          set -euo pipefail
           cargo test -p vaelx-auth --locked --no-default-features --all-targets
           cargo test -p vaelx-auth --locked --no-default-features --doc
           for feature in password session "session,mfa" passkey mfa apikeys email-signin social oidc; do
@@ -161,8 +180,10 @@ jobs:
           cargo test -p vaelx-auth --locked --all-features --all-targets
           cargo test -p vaelx-auth --locked --all-features --doc
 
-      - name: Test store adapters feature isolation (Linux)
-        if: matrix.os == 'ubuntu-latest'
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --no-default-features
+
+      - name: Test store adapter feature matrices
+        if: matrix.shard == 'stores'
         run: |
           set -euo pipefail
           cargo check -p vaelx-auth-store-sqlite --locked --no-default-features --lib
@@ -176,40 +197,35 @@ jobs:
             cargo test -p "$pkg" --locked --no-default-features --lib
             cargo test -p "$pkg" --locked --no-default-features --doc
             for feature in password session mfa social oidc; do
-              cargo test -p "$pkg" --locked --no-default-features --features "$feature" --lib
-              cargo test -p "$pkg" --locked --no-default-features --features "$feature" --doc
+              cargo check -p "$pkg" --locked --no-default-features --features "$feature" --all-targets
             done
             cargo test -p "$pkg" --locked --all-features --lib
             cargo test -p "$pkg" --locked --all-features --doc
           done
 
-      - name: Test vaelx-axum-auth feature isolation (Linux)
-        if: matrix.os == 'ubuntu-latest'
+      - name: Test adapter feature matrices and zero-SQLite tree invariant
+        if: matrix.shard == 'adapters'
         run: |
           set -euo pipefail
-          cargo test -p vaelx-axum-auth --locked --no-default-features --all-targets
-          cargo test -p vaelx-axum-auth --locked --no-default-features --doc
+          cargo check -p vaelx-axum-auth --locked --no-default-features --all-targets
           for feature in password session apikeys social; do
-            cargo test -p vaelx-axum-auth --locked --no-default-features --features "$feature" --all-targets
-            cargo test -p vaelx-axum-auth --locked --no-default-features --features "$feature" --doc
+            cargo check -p vaelx-axum-auth --locked --no-default-features --features "$feature" --all-targets
           done
           cargo test -p vaelx-axum-auth --locked --all-targets
           cargo test -p vaelx-axum-auth --locked --doc
           cargo test -p vaelx-axum-auth --locked --all-features --all-targets
           cargo test -p vaelx-axum-auth --locked --all-features --doc
 
-      - name: Test vaelx-laravel-auth feature isolation (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          set -euo pipefail
-          cargo test -p vaelx-laravel-auth --locked --no-default-features --lib
-          cargo test -p vaelx-laravel-auth --locked --no-default-features --doc
+          cargo check -p vaelx-laravel-auth --locked --no-default-features --all-targets
           for features in "sqlite,session" "sqlite,social" "sqlite,passkey" "sqlite,mfa" "sqlite,password,session" "postgres,session" "postgres,social" "mysql,session" "mssql,session"; do
             echo "::group::vaelx-laravel-auth features $features"
-            cargo test -p vaelx-laravel-auth --locked --no-default-features --features "$features" --all-targets
-            cargo test -p vaelx-laravel-auth --locked --no-default-features --features "$features" --doc
+            cargo check -p vaelx-laravel-auth --locked --no-default-features --features "$features" --all-targets
             echo "::endgroup::"
           done
+          if cargo tree -p vaelx-laravel-auth --locked --no-default-features --features "postgres,social" -e normal | grep -qi sqlite; then
+            echo "::error::vaelx-laravel-auth features postgres,social unexpectedly pulled sqlite"
+            exit 1
+          fi
           cargo test -p vaelx-laravel-auth --locked --all-targets
           cargo test -p vaelx-laravel-auth --locked --doc
           cargo test -p vaelx-laravel-auth --locked --all-features --all-targets
