@@ -459,7 +459,10 @@ async fn exercise_rbac_routes_and_signout(
     }
 
     exercise_api_keys(app, cookie_hdr, csrf_tok).await;
+    exercise_admin_scope_and_signout(app, cookie_hdr, csrf_tok).await;
+}
 
+async fn exercise_admin_scope_and_signout(app: &Router, cookie_hdr: &str, csrf_tok: &str) {
     // Mint an admin:read-scoped API key and verify RequireAuthLayer::require_scope allows it.
     let admin_key_resp = app
         .clone()
@@ -491,6 +494,21 @@ async fn exercise_rbac_routes_and_signout(
         .await
         .unwrap();
     assert_eq!(admin_scoped_ok.status(), StatusCode::OK);
+
+    // Sign-out rejects explicit API-key headers (401) and preserves session.
+    let signout_api_key = app
+        .clone()
+        .oneshot(
+            Request::post("/custom-auth/sign-out")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_key}"))
+                .header(header::COOKIE, cookie_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signout_api_key.status(), StatusCode::UNAUTHORIZED);
+    assert!(signout_api_key.headers().get(header::SET_COOKIE).is_none());
 
     // Cookie-authenticated sign-out requires Origin/Sec-Fetch-Site + CSRF token.
     let signout_no_origin = app

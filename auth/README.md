@@ -56,12 +56,22 @@ async fn main() {
     let attempt = auth.begin_sign_in(tenant_id, "alice@example.test", now).await.unwrap();
     assert!(verify_password(b"correct horse battery staple", attempt.password_hash()).unwrap());
     let finished = auth
-        .finish_sign_in(attempt, SignInOutcome::Matched, now)
+        .finish_sign_in(
+            attempt,
+            SignInOutcome::Verified {
+                replacement_hash: None,
+            },
+            now,
+        )
         .await
         .unwrap();
 
     if let FinishedSignIn::Session(issued) = finished {
-        assert_eq!(issued.session.user_id, user.id);
+        let sess = auth
+            .resolve_session(issued.token().expose(), now)
+            .await
+            .unwrap();
+        assert_eq!(sess.user_id, user.id);
     }
 }
 ```

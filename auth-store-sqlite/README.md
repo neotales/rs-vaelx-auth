@@ -28,13 +28,14 @@
 ## 🚀 Quick start
 
 ```sh
-cargo add vaelx-auth-store-sqlite vaelx-auth-core
+cargo add vaelx-auth-store-sqlite vaelx-auth-core neotales-dbapi-sqlite
 cargo add tokio --features tokio/full
 ```
 
 ```rust
+use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 use vaelx_auth_core::{AuthModules, AuthStore, Id, Timestamp};
-use vaelx_auth_store_sqlite::{open_memory_with_modules, migrate_with_pool};
+use vaelx_auth_store_sqlite::{SqliteStore, migrate_with_pool, open_memory_with_modules};
 
 #[tokio::main]
 async fn main() {
@@ -42,8 +43,16 @@ async fn main() {
     let tenant_id = Id::now_v7();
     store.create_tenant(tenant_id, "acme", Timestamp::now_utc()).await.unwrap();
 
-    // Or migrate an existing pooled SQLite handle separately:
-    let _fn_ref = migrate_with_pool;
+    // Or migrate and wrap an externally managed SQLite pool:
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    migrate_with_pool(&pool).await.unwrap();
+    let pooled = SqliteStore::new(pool);
+    pooled
+        .create_tenant(Id::now_v7(), "pooled-acme", Timestamp::now_utc())
+        .await
+        .unwrap();
 }
 ```
 

@@ -169,6 +169,8 @@ impl VerifiedClaims {
 struct JwtHeader {
     alg: String,
     kid: Option<String>,
+    #[serde(default)]
+    crit: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -271,20 +273,26 @@ impl TokenVerifier {
             let Some(obj) = entry.as_object() else {
                 return Err(VerifyError::InvalidJwk);
             };
+            if let Some(use_val) = obj.get("use") {
+                let Some(use_str) = use_val.as_str() else {
+                    return Err(VerifyError::InvalidJwk);
+                };
+                if use_str != "sig" {
+                    continue;
+                }
+            }
             let Some(kty) = obj.get("kty").and_then(serde_json::Value::as_str) else {
                 return Err(VerifyError::InvalidJwk);
             };
-            let crv = obj.get("crv").and_then(serde_json::Value::as_str);
-            match (kty, crv) {
-                ("EC", Some("P-384")) | ("OKP", Some("Ed25519")) => {
+            if matches!(kty, "EC" | "OKP") {
+                let Some(crv) = obj.get("crv").and_then(serde_json::Value::as_str) else {
+                    return Err(VerifyError::InvalidJwk);
+                };
+                if matches!((kty, crv), ("EC", "P-384") | ("OKP", "Ed25519")) {
                     let jwk: Jwk =
                         serde_json::from_value(entry).map_err(|_| VerifyError::InvalidJwk)?;
                     keys.push(jwk);
                 }
-                ("EC" | "OKP", None) if obj.get("crv").is_none() => {
-                    return Err(VerifyError::InvalidJwk);
-                }
-                _ => {}
             }
         }
         Self::from_jwks(&Jwks { keys })
@@ -341,7 +349,7 @@ impl TokenVerifier {
         let header: JwtHeader =
             serde_json::from_slice(&header_bytes).map_err(|_| VerifyError::InvalidEncoding)?;
 
-        if header.alg != "ES384" && header.alg != "EdDSA" {
+        if header.crit.is_some() || (header.alg != "ES384" && header.alg != "EdDSA") {
             return Err(VerifyError::UnsupportedHeader);
         }
         let kid = header.kid.ok_or(VerifyError::UnsupportedHeader)?;
@@ -649,6 +657,92 @@ mod tests {
         assert_eq!(
             verifier.verify(&jwt_enc, now).unwrap_err(),
             VerifyError::UnknownKey
+        );
+    }
+
+    #[test]
+    fn rejects_tokens_with_crit_header() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let jwk = Jwk {
+            kty: "OKP".to_owned(),
+            crv: "Ed25519".to_owned(),
+            alg: Some("EdDSA".to_owned()),
+            key_use: Some("sig".to_owned()),
+            kid: "kid-crit".to_owned(),
+            x: URL_SAFE_NO_PAD.encode(sk.verifying_key().as_bytes()),
+            y: None,
+        };
+        let verifier = TokenVerifier::from_jwks(&Jwks { keys: vec![jwk] }).unwrap();
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&sample_claims(now)).unwrap());
+
+        for raw_hdr in [
+            br#"{"alg":"EdDSA","typ":"JWT","kid":"kid-crit","crit":["exp"]}"#.as_slice(),
+            br#"{"alg":"EdDSA","typ":"JWT","kid":"kid-crit","crit":["x-policy"]}"#.as_slice(),
+            br#"{"alg":"EdDSA","typ":"JWT","kid":"kid-crit","crit":[]}"#.as_slice(),
+        ] {
+            let hdr = URL_SAFE_NO_PAD.encode(raw_hdr);
+            let input = format!("{hdr}.{payload}");
+            let jwt = format!(
+                "{input}.{}",
+                URL_SAFE_NO_PAD.encode(sk.sign(input.as_bytes()).to_bytes())
+            );
+            assert_eq!(
+                verifier.verify(&jwt, now).unwrap_err(),
+                VerifyError::UnsupportedHeader
+            );
+        }
+    }
+
+    #[test]
+    fn from_jwks_json_handles_enc_without_kid_and_rejects_non_string_crv() {
+        let ed_sk = SigningKey::from_bytes(&[13u8; 32]);
+        let enc_missing_kid = serde_json::json!({
+            "keys": [
+                {
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "use": "enc",
+                    "x": URL_SAFE_NO_PAD.encode(ed_sk.verifying_key().as_bytes())
+                },
+                {
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "use": "sig",
+                    "kid": "sig-1",
+                    "x": URL_SAFE_NO_PAD.encode(ed_sk.verifying_key().as_bytes())
+                }
+            ]
+        })
+        .to_string();
+        let verifier =
+            TokenVerifier::from_jwks_json(&enc_missing_kid).expect("enc key without kid ignored");
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT","kid":"sig-1"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&sample_claims(now)).unwrap());
+        let input = format!("{hdr}.{payload}");
+        let jwt = format!(
+            "{input}.{}",
+            URL_SAFE_NO_PAD.encode(ed_sk.sign(input.as_bytes()).to_bytes())
+        );
+        assert_eq!(verifier.verify(&jwt, now).unwrap().sub, "user-1");
+
+        let bad_crv = serde_json::json!({
+            "keys": [
+                {
+                    "kty": "EC",
+                    "crv": 123,
+                    "use": "sig",
+                    "kid": "bad-crv",
+                    "x": "AAAA",
+                    "y": "AAAA"
+                }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            TokenVerifier::from_jwks_json(&bad_crv).unwrap_err(),
+            VerifyError::InvalidJwk
         );
     }
 }

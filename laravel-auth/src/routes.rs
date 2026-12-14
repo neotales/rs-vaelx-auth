@@ -1170,7 +1170,7 @@ fn dispatch_proof(
             }
             accepted()
         }
-        Err(AuthError::Store) => auth_error(AuthError::Store),
+        Err(err @ (AuthError::Store | AuthError::AuditDelivery)) => auth_error(err),
         Err(_) => accepted(),
     }
 }
@@ -1241,8 +1241,9 @@ async fn email_signin_request(auth: Inject<VaelAuth>, request: Request) -> Respo
             }
             accepted()
         }
-        Err(AuthError::Invalid) => auth_error(AuthError::Invalid),
-        Err(AuthError::Store) => auth_error(AuthError::Store),
+        Err(err @ (AuthError::Invalid | AuthError::Store | AuthError::AuditDelivery)) => {
+            auth_error(err)
+        }
         Err(_) => accepted(),
     }
 }
@@ -1598,10 +1599,7 @@ async fn verify_api_key(auth: Inject<VaelAuth>, request: Request) -> Response {
             "api keys are not configured",
         );
     };
-    let Some(token) = request
-        .header("x-api-key")
-        .or_else(|| request.bearer_token())
-    else {
+    let Some(token) = crate::guards::extract_api_key(&request) else {
         return fail(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     match keys.lookup(token, now()).await {
@@ -1925,9 +1923,7 @@ async fn effective_access(auth: Inject<VaelAuth>, request: Request) -> Response 
         Ok(a) => a,
         Err(resp) => return resp,
     };
-    let user: crate::user::VaelUser = if let Some(token) = request
-        .header("x-api-key")
-        .or_else(|| request.bearer_token())
+    let user: crate::user::VaelUser = if let Some(token) = crate::guards::extract_api_key(&request)
     {
         #[cfg(feature = "apikeys")]
         {

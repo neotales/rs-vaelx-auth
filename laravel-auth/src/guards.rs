@@ -20,10 +20,17 @@ fn map_auth_error(err: AuthError) -> laravel::Error {
     }
 }
 
-fn extract_api_key(request: &Request) -> Option<&str> {
+pub(crate) fn extract_api_key(request: &Request) -> Option<&str> {
     request
         .header("x-api-key")
-        .or_else(|| request.bearer_token())
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .or_else(|| {
+            request
+                .bearer_token()
+                .map(str::trim)
+                .filter(|val| !val.is_empty())
+        })
 }
 
 /// Laravel [`RequestGuard`] authenticating requests via Vael Auth API keys or session cookies.

@@ -1331,6 +1331,9 @@ async fn security_api_key_wildcard_narrow_scope_xff_and_sliding_cookie() {
                 route
                     .get("/sec/scope", || async { "ok" })
                     .middleware(RequireScope::new("billing:read"));
+                route
+                    .get("/sec/empty-scope", || async { "ok" })
+                    .middleware(RequireScope::all(Vec::<String>::new()));
             });
         })
         .create();
@@ -1404,12 +1407,23 @@ async fn verify_narrow_api_key_precedence_and_sliding(
         .header("authorization", format!("Bearer {raw_key}"))
         .await
         .assert_status(200);
-    for path in ["/sec/role", "/sec/perm", "/sec/group"] {
+    for path in ["/sec/role", "/sec/perm", "/sec/group", "/sec/empty-scope"] {
         app.get(path)
             .header("authorization", format!("Bearer {raw_key}"))
             .await
             .assert_status(403);
     }
+
+    // Trimmed/empty x-api-key matches Axum behavior cleanly.
+    app.get("/auth/api-keys/verify")
+        .header("x-api-key", format!("  {raw_key}  "))
+        .await
+        .assert_status(200);
+    app.get("/auth/access")
+        .with_cookies_from(signin)
+        .header("x-api-key", "   ")
+        .await
+        .assert_status(200);
 
     // Invalid API key header with valid session cookie MUST NOT fall back to session cookie.
     app.get("/sec/scope")
@@ -1622,4 +1636,66 @@ fn migration_modules_for_dialect_matches_all_four_backends() {
         4,
         "each SQL dialect must retain its distinct auth_core schema fingerprint"
     );
+}
+
+struct FailAfterFirstAuditHook(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl vaelx_laravel_auth::AuditHook for FailAfterFirstAuditHook {
+    async fn on_audit(
+        &self,
+        _: &vaelx_laravel_auth::AuditHookEvent,
+    ) -> Result<(), vaelx_auth_core::AuthError> {
+        if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            Err(vaelx_auth_core::AuthError::AuditDelivery)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn proof_dispatch_surfaces_strict_audit_delivery_failure_as_500() {
+    use vaelx_laravel_auth::{AuditHook, AuditHookMode};
+
+    let hook = Arc::new(FailAfterFirstAuditHook(std::sync::atomic::AtomicBool::new(
+        false,
+    )));
+    let cfg = VaelAuthConfig::from_dbapi("audit-proof", TEST_DIGEST_KEY)
+        .cookie_secure(false)
+        .auditing(true)
+        .audit_hook(hook as Arc<dyn AuditHook>)
+        .audit_hook_mode(AuditHookMode::Strict)
+        .on_proof(|_, _, _| {});
+    let app = Application::configure()
+        .with_env("APP_KEY", test_app_key())
+        .with_dbapi(DbapiConfig::sqlite_memory())
+        .with_vael_auth(cfg)
+        .create();
+    app.boot().await.expect("boot audit-proof app");
+
+    app.post("/auth/sign-up")
+        .header("origin", LOCAL_ORIGIN)
+        .cookie("neotales.csrf", CSRF_TOKEN)
+        .header("x-csrf-token", CSRF_TOKEN)
+        .json(json!({ "email": "proof@acme.test", "password": "very strong secret passphrase" }))
+        .await
+        .assert_status(201);
+
+    app.post("/auth/email/verify/request")
+        .header("origin", LOCAL_ORIGIN)
+        .cookie("neotales.csrf", CSRF_TOKEN)
+        .header("x-csrf-token", CSRF_TOKEN)
+        .json(json!({ "email": "proof@acme.test" }))
+        .await
+        .assert_status(500);
+
+    #[cfg(feature = "email-signin")]
+    app.post("/auth/email/sign-in/request")
+        .header("origin", LOCAL_ORIGIN)
+        .cookie("neotales.csrf", CSRF_TOKEN)
+        .header("x-csrf-token", CSRF_TOKEN)
+        .json(json!({ "email": "proof@acme.test" }))
+        .await
+        .assert_status(500);
 }

@@ -36,7 +36,7 @@ cargo add vaelx-auth-core
 use vaelx_auth_core::{AuthModules, SEEDED_ROLES};
 
 fn main() {
-    let modules = AuthModules::with_rbac();
+    let modules = AuthModules::core_only().with_rbac(true);
     assert!(modules.validate().is_ok());
     assert!(modules.rbac);
     assert_eq!(SEEDED_ROLES, ["owner", "admin", "member"]);

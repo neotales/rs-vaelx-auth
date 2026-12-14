@@ -62,7 +62,7 @@ async fn main() {
         })
         .create();
 
-    app.serve("127.0.0.1:3000".parse().unwrap()).await.unwrap();
+    app.serve("127.0.0.1:3000").await.unwrap();
 }
 ```
 

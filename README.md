@@ -42,10 +42,14 @@
 
 The workspace includes non-shipping E2E servers and frontend integration apps:
 
-- [e2e-axum](https://github.com/neotales/rs-vaelx-auth/blob/dev/e2e-axum/Cargo.toml): Axum HTTP and HTMX test server for `vaelx-axum-auth`.
-- [e2e-laravel](https://github.com/neotales/rs-vaelx-auth/blob/dev/e2e-laravel/Cargo.toml): Laravel Rust HTTP and HTMX test server for `vaelx-laravel-auth`.
-- [React + shadcn UI](https://github.com/neotales/rs-vaelx-auth/blob/dev/examples/react-shadcn/README.md): SPA example backed by the Axum or Laravel E2E API.
+- [e2e-axum](https://github.com/neotales/rs-vaelx-auth/blob/dev/e2e-axum/README.md): Axum HTTP and HTMX test server for `vaelx-axum-auth`.
+- [e2e-laravel](https://github.com/neotales/rs-vaelx-auth/blob/dev/e2e-laravel/README.md): Laravel Rust HTTP and HTMX test server for `vaelx-laravel-auth`.
+- [React + shadcn UI](https://github.com/neotales/rs-vaelx-auth/blob/dev/examples/react-shadcn/README.md): React SPA example backed by the Axum or Laravel E2E API.
+- [Svelte + shadcn UI](https://github.com/neotales/rs-vaelx-auth/blob/dev/examples/svelte-shadcn/README.md): Svelte SPA example backed by the Axum or Laravel E2E API.
+- [Vue UI](https://github.com/neotales/rs-vaelx-auth/blob/dev/examples/vue/README.md): Vue SPA example backed by the Axum or Laravel E2E API.
+- [Solid UI](https://github.com/neotales/rs-vaelx-auth/blob/dev/examples/solid/README.md): SolidJS SPA example backed by the Axum or Laravel E2E API.
 - [HTMX UI](https://github.com/neotales/rs-vaelx-auth/blob/dev/examples/htmx/README.md): Server-rendered HTML fragment example.
+- [Playwright UI suite](https://github.com/neotales/rs-vaelx-auth/blob/dev/examples/e2e/package.json): Cross-framework browser E2E suite exercising the UI examples.
 
 ## 📦 Requirements
 

@@ -410,6 +410,9 @@ async fn sign_out(State(auth): State<AxumAuth>, headers: HeaderMap) -> Response 
     if let Err(resp) = guard_cookie_mutation(&scoped, &headers) {
         return resp;
     }
+    if crate::extract_api_key(&headers).is_some() {
+        return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
     let result =
         if let Some(raw_cookie) = crate::extract_cookie(&headers, scoped.session_cookie_name()) {
             let engine = scoped.engine();

@@ -22,7 +22,7 @@
 - Signs ID tokens and JWT access tokens with `ES384` (`P-384`, default) or `EdDSA` (`Ed25519`), not full Discovery `RS256`.
 - Derives each `kid` from a truncated `16`-byte SHA-256 RFC 7638 JWK thumbprint and retains retired public keys across `rotate_signing_key` calls for zero-downtime rollover.
 - Supports authorization code flow with `S256` PKCE, refresh token rotation with reuse detection, confidential `client_credentials`, `userinfo`, RFC 7662 introspection, and RFC 7009 revocation.
-- Enforces `email`-scope gating on `access_token` claims and `userinfo` payloads and bounds in-memory client, code, and token stores.
+- Enforces `email`-scope gating on `access_token` claims and `userinfo` payloads and bounds in-memory authorization code, refresh token, and revoked JTI stores.
 
 ## 🚀 Quick start
 

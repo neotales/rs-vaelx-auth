@@ -341,7 +341,8 @@ impl Middleware for RequireScope {
                 Err(laravel::abort_with(403, "API key scope required."))
             }
             AuthMethod::ApiKey { .. } => {
-                if self.scopes.iter().all(|scope| user.has_scope(scope)) {
+                if !self.scopes.is_empty() && self.scopes.iter().all(|scope| user.has_scope(scope))
+                {
                     Ok(next.run(request).await)
                 } else {
                     Err(laravel::abort_with(403, "Forbidden."))
