@@ -36,6 +36,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
 
 jobs:
   deny:
@@ -44,6 +45,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -53,7 +56,7 @@ jobs:
         run: cargo install cargo-deny --version 0.20.2 --locked
 
       - name: Check advisories, licences, bans, and sources
-        run: cargo deny check
+        run: cargo deny --locked check
 
   audit:
     name: cargo audit
@@ -61,6 +64,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -74,6 +79,7 @@ jobs:
         run: cargo install cargo-audit --version 0.22.2 --locked
 
       # `cargo audit` reads no config file. The reason and delete condition live
-      # in `deny.toml`; keep this `--ignore` list synchronized with `deny.toml`.
+      # in `deny.toml` (plus pre-0.1.0 transitive chrono RUSTSEC-2026-0543);
+      # drop entries once resolved in the 0.1.0 lockfile refresh.
       - name: Check the lockfile against the advisory database
-        run: cargo audit --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0440
+        run: cargo audit --deny yanked --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0440 --ignore RUSTSEC-2026-0543

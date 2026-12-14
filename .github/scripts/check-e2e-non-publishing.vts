@@ -1,33 +1,17 @@
-// Verify that non-shipping e2e apps declare publish = false.
-
-import { readTextFile } from "vael:fs";
+// Verify via Cargo metadata that e2e-axum and e2e-laravel declare publish = false
+// and that all 10 publishable crates remain publishable.
 import process from "node:process";
-import { parseToml, type TomlTable } from "./toml.vts";
+import { workspaceMetadata } from "./lib/workspace-metadata.vts";
 
-const E2E_MANIFESTS = ["e2e-axum/Cargo.toml", "e2e-laravel/Cargo.toml"];
-
-function asTable(value: unknown): TomlTable | null {
-  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-    return value as TomlTable;
+try {
+  const ws = workspaceMetadata();
+  for (const pkg of ws.nonPublishing) {
+    console.log(`${pkg.name}: publish = false (${pkg.manifest_dir})`);
   }
-  return null;
+  console.log(
+    `verified ${ws.nonPublishing.length} non-publishing e2e packages and ${ws.packages.length} publishable crates`,
+  );
+} catch (error) {
+  console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
 }
-
-function main(): number {
-  for (const manifestPath of E2E_MANIFESTS) {
-    const parsed = parseToml(readTextFile(manifestPath));
-    const pkg = asTable(parsed["package"]);
-    if (!pkg) {
-      console.error(`${manifestPath} has no [package] table`);
-      return 1;
-    }
-    if (pkg["publish"] !== false) {
-      console.error(`${manifestPath} must declare publish = false`);
-      return 1;
-    }
-  }
-  console.log("verified e2e-axum and e2e-laravel have publish = false");
-  return 0;
-}
-
-process.exitCode = main();
