@@ -15,6 +15,7 @@ fn map_auth_error(err: AuthError) -> laravel::Error {
         AuthError::NotFound => laravel::abort_with(404, "Authentication record not found."),
         AuthError::Conflict => laravel::abort_with(409, "Authentication conflict."),
         AuthError::Store => laravel::Error::msg("authentication store error"),
+        AuthError::AuditDelivery => laravel::Error::msg("authentication audit delivery failed"),
         AuthError::Unsupported => laravel::Error::msg("unsupported authentication operation"),
     }
 }

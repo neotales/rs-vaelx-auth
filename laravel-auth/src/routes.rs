@@ -17,7 +17,7 @@ use vaelx_auth::SessionInfo;
 #[cfg(feature = "password")]
 use vaelx_auth::hash_password;
 #[cfg(all(feature = "password", feature = "session"))]
-use vaelx_auth::{FinishedSignIn, IntoFinishedSignIn, SignInOutcome, verify_password};
+use vaelx_auth::{FinishedSignIn, SignInOutcome, verify_dummy_password, verify_password};
 #[cfg(any(feature = "password", feature = "apikeys"))]
 use vaelx_auth_core::User;
 use vaelx_auth_core::{AuthError, Id, Membership, MembershipStatus, Purpose, Timestamp};
@@ -308,7 +308,9 @@ fn auth_error(err: AuthError) -> Response {
         AuthError::NotFound => (StatusCode::NOT_FOUND, "not found"),
         AuthError::Invalid => (StatusCode::BAD_REQUEST, "invalid input"),
         AuthError::Conflict => (StatusCode::CONFLICT, "conflict"),
-        AuthError::Store => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+        AuthError::Store | AuthError::AuditDelivery => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
         AuthError::Unsupported => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
     };
     fail(status, message)
@@ -473,7 +475,7 @@ fn ensure_csrf_cookie(had_csrf_cookie: bool, auth: &VaelAuth, response: &mut Res
     }
 }
 
-#[cfg(any(feature = "password", feature = "email-signin"))]
+#[cfg(feature = "session")]
 fn session_json(session: &vaelx_auth_core::Session) -> serde_json::Value {
     json!({
         "user_id": session.user_id.to_string(),
@@ -590,16 +592,24 @@ async fn sign_in(auth: Inject<VaelAuth>, request: Request) -> Response {
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    let password = body.password.into_bytes();
     let attempt = match call
         .begin_sign_in(auth.tenant_id(), &body.email, now())
         .await
     {
         Ok(a) => a,
+        Err(AuthError::Unauthorized) => {
+            let _ = on_blocking(move || -> Result<(), AuthError> {
+                let _ = verify_dummy_password(&password);
+                Ok(())
+            })
+            .await;
+            return auth_error(AuthError::Unauthorized);
+        }
         Err(err) => return auth_error(err),
     };
     let stored = attempt.password_hash().to_owned();
     let rehash = attempt.needs_rehash();
-    let password = body.password.into_bytes();
     let checked = on_blocking(move || -> Result<(bool, Option<String>), AuthError> {
         if !verify_password(&password, &stored).unwrap_or(false) {
             return Ok((false, None));
@@ -623,11 +633,7 @@ async fn sign_in(auth: Inject<VaelAuth>, request: Request) -> Response {
     } else {
         SignInOutcome::Failed
     };
-    match call
-        .finish_sign_in(attempt, outcome, now())
-        .await
-        .map(IntoFinishedSignIn::into_finished_sign_in)
-    {
+    match call.finish_sign_in(attempt, outcome, now()).await {
         Ok(FinishedSignIn::Session(issued)) => {
             issue_session_response(&auth, &engine, issued.token().expose()).await
         }
@@ -642,10 +648,7 @@ async fn sign_in(auth: Inject<VaelAuth>, request: Request) -> Response {
     }
 }
 
-#[cfg(any(
-    all(feature = "password", feature = "session"),
-    feature = "email-signin"
-))]
+#[cfg(feature = "session")]
 async fn issue_session_response(
     auth: &VaelAuth,
     engine: &vaelx_auth::Auth<'_, SharedAuthStore>,

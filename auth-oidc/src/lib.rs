@@ -12,7 +12,7 @@
 //!
 //! No logging occurs inside this crate; callers inspect typed [`OidcError`] values.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::RwLock;
 
@@ -360,11 +360,18 @@ enum ActiveSigningKey {
     Ed25519(SigningKey),
 }
 
+const KEY_RETENTION_SKEW_SECS: i64 = 300;
+const OIDC_PRUNE_BATCH: usize = 32;
+const MAX_AUTH_CODES: usize = 65_536;
+const MAX_REFRESH_TOKENS: usize = 65_536;
+const MAX_REVOKED_JTIS: usize = 65_536;
+
 struct SigningKeyEntry {
     alg: SigningAlgorithm,
     kid: String,
     signing_key: ActiveSigningKey,
     jwk: Jwk,
+    retained_until: Option<i64>,
 }
 
 struct AuthCodeRecord {
@@ -375,13 +382,12 @@ struct AuthCodeRecord {
     code_challenge: Option<String>,
     subject: AuthorizeSubject,
     expires_at: Timestamp,
-    consumed: bool,
 }
 
 struct RefreshTokenRecord {
     family_id: Id,
     client_id: String,
-    scope: String,
+    grant_scope: String,
     subject: AuthorizeSubject,
     expires_at: Timestamp,
     rotated: bool,
@@ -392,8 +398,164 @@ struct ProviderState {
     keys: Vec<SigningKeyEntry>,
     clients: HashMap<String, OidcClient>,
     auth_codes: HashMap<[u8; 32], AuthCodeRecord>,
+    auth_code_queue: VecDeque<[u8; 32]>,
     refresh_tokens: HashMap<[u8; 32], RefreshTokenRecord>,
+    refresh_queue: VecDeque<[u8; 32]>,
+    refresh_families: HashMap<Id, Vec<[u8; 32]>>,
     revoked_jtis: HashMap<String, i64>,
+    revoked_jti_queue: VecDeque<String>,
+    latest_clock: Option<i64>,
+}
+
+impl ProviderState {
+    fn prune_historical_keys(&mut self, clock_ts: i64) {
+        if self.keys.len() <= 1 {
+            return;
+        }
+        let active = self.keys.remove(0);
+        self.keys
+            .retain(|entry| entry.retained_until.is_some_and(|until| clock_ts <= until));
+        self.keys.insert(0, active);
+    }
+
+    fn remove_refresh_from_family(&mut self, family_id: Id, digest: &[u8; 32]) {
+        if let Some(digests) = self.refresh_families.get_mut(&family_id) {
+            digests.retain(|item| item != digest);
+            if digests.is_empty() {
+                self.refresh_families.remove(&family_id);
+            }
+        }
+    }
+
+    fn revoke_family(&mut self, family_id: Id) {
+        if let Some(digests) = self.refresh_families.get(&family_id) {
+            for digest in digests {
+                if let Some(entry) = self.refresh_tokens.get_mut(digest) {
+                    entry.revoked = true;
+                }
+            }
+        }
+    }
+
+    fn insert_refresh_token(
+        &mut self,
+        digest_key: &[u8; 32],
+        family_id: Id,
+        client_id: String,
+        grant_scope: String,
+        subject: AuthorizeSubject,
+        expires_at: Timestamp,
+    ) -> Result<String, OidcError> {
+        let rt = random_token("vsr")?;
+        let digest = keyed_digest(digest_key, "oidc_refresh_token", &rt);
+        self.refresh_tokens.insert(
+            digest,
+            RefreshTokenRecord {
+                family_id,
+                client_id,
+                grant_scope,
+                subject,
+                expires_at,
+                rotated: false,
+                revoked: false,
+            },
+        );
+        self.refresh_queue.push_back(digest);
+        self.refresh_families
+            .entry(family_id)
+            .or_default()
+            .push(digest);
+        Ok(rt.to_string())
+    }
+
+    fn observe_now_and_prune(&mut self, now: Timestamp) {
+        let now_ts = now.unix_timestamp();
+        let effective_clock = self.latest_clock.map_or(now_ts, |prev| prev.max(now_ts));
+        self.latest_clock = Some(effective_clock);
+        self.prune_historical_keys(effective_clock);
+
+        // Incremental auth code expiry sweep (O(1) bounded per operation).
+        for _ in 0..OIDC_PRUNE_BATCH {
+            let Some(key) = self.auth_code_queue.pop_front() else {
+                break;
+            };
+            match self.auth_codes.get(&key) {
+                Some(rec) if rec.expires_at > now => self.auth_code_queue.push_back(key),
+                Some(_) => {
+                    self.auth_codes.remove(&key);
+                }
+                None => {}
+            }
+        }
+        if self.auth_codes.len() >= MAX_AUTH_CODES {
+            self.auth_codes.retain(|_, rec| rec.expires_at > now);
+            while self.auth_codes.len() >= MAX_AUTH_CODES {
+                let Some(evict) = self.auth_code_queue.pop_front() else {
+                    break;
+                };
+                self.auth_codes.remove(&evict);
+            }
+        }
+
+        // Incremental refresh token expiry sweep (retaining rotated/revoked only through TTL).
+        for _ in 0..OIDC_PRUNE_BATCH {
+            let Some(key) = self.refresh_queue.pop_front() else {
+                break;
+            };
+            match self.refresh_tokens.get(&key) {
+                Some(rec) if rec.expires_at > now => self.refresh_queue.push_back(key),
+                Some(rec) => {
+                    let family_id = rec.family_id;
+                    self.refresh_tokens.remove(&key);
+                    self.remove_refresh_from_family(family_id, &key);
+                }
+                None => {}
+            }
+        }
+        if self.refresh_tokens.len() >= MAX_REFRESH_TOKENS {
+            let expired: Vec<([u8; 32], Id)> = self
+                .refresh_tokens
+                .iter()
+                .filter(|(_, rec)| rec.expires_at <= now)
+                .map(|(k, rec)| (*k, rec.family_id))
+                .collect();
+            for (k, fid) in expired {
+                self.refresh_tokens.remove(&k);
+                self.remove_refresh_from_family(fid, &k);
+            }
+            while self.refresh_tokens.len() >= MAX_REFRESH_TOKENS {
+                let Some(evict) = self.refresh_queue.pop_front() else {
+                    break;
+                };
+                if let Some(rec) = self.refresh_tokens.remove(&evict) {
+                    self.remove_refresh_from_family(rec.family_id, &evict);
+                }
+            }
+        }
+
+        // Incremental revoked JTI sweep.
+        for _ in 0..OIDC_PRUNE_BATCH {
+            let Some(jti) = self.revoked_jti_queue.pop_front() else {
+                break;
+            };
+            match self.revoked_jtis.get(&jti) {
+                Some(&exp) if exp > now_ts => self.revoked_jti_queue.push_back(jti),
+                Some(_) => {
+                    self.revoked_jtis.remove(&jti);
+                }
+                None => {}
+            }
+        }
+        if self.revoked_jtis.len() >= MAX_REVOKED_JTIS {
+            self.revoked_jtis.retain(|_, exp| *exp > now_ts);
+            while self.revoked_jtis.len() >= MAX_REVOKED_JTIS {
+                let Some(evict) = self.revoked_jti_queue.pop_front() else {
+                    break;
+                };
+                self.revoked_jtis.remove(&evict);
+            }
+        }
+    }
 }
 
 /// Configuration for [`OidcProvider`].
@@ -479,14 +641,22 @@ impl OidcProvider {
                 keys: vec![initial],
                 clients: HashMap::new(),
                 auth_codes: HashMap::new(),
+                auth_code_queue: VecDeque::new(),
                 refresh_tokens: HashMap::new(),
+                refresh_queue: VecDeque::new(),
+                refresh_families: HashMap::new(),
                 revoked_jtis: HashMap::new(),
+                revoked_jti_queue: VecDeque::new(),
+                latest_clock: None,
             }),
         })
     }
 
     /// Rotate the active signing key using `config.signing_algorithm` while retaining previous
-    /// public keys in JWKS so already-issued tokens remain verifiable until expiry.
+    /// public keys in JWKS until their last-issued token expiry plus skew.
+    ///
+    /// Note: state is kept in memory per [`OidcProvider`] instance; process restarts replace keys
+    /// unless persisted externally.
     ///
     /// # Errors
     /// Returns [`OidcError::ServerError`] on RNG or lock failure.
@@ -495,7 +665,10 @@ impl OidcProvider {
     }
 
     /// Rotate the active signing key with an explicit [`SigningAlgorithm`] while retaining previous
-    /// public keys in JWKS for seamless cross-algorithm key rollover.
+    /// public keys in JWKS through their last-issued token expiry plus skew.
+    ///
+    /// Note: state is kept in memory per [`OidcProvider`] instance; process restarts replace keys
+    /// unless persisted externally.
     ///
     /// # Errors
     /// Returns [`OidcError::ServerError`] on RNG or lock failure.
@@ -507,9 +680,22 @@ impl OidcProvider {
         let kid = next.kid.clone();
         let mut guard = self.state.write().map_err(|_| OidcError::ServerError)?;
         guard.keys.insert(0, next);
-        // Keep up to 4 historical verification keys in JWKS.
-        guard.keys.truncate(5);
+        let clock_ts = guard.latest_clock.unwrap_or(0);
+        guard.prune_historical_keys(clock_ts);
         Ok(kid)
+    }
+
+    /// Return current in-memory `(auth_codes, refresh_tokens, signing_keys)` counts for monitoring.
+    ///
+    /// # Errors
+    /// Returns [`OidcError::ServerError`] if the internal lock is poisoned.
+    pub fn state_counts(&self) -> Result<(usize, usize, usize), OidcError> {
+        let guard = self.state.read().map_err(|_| OidcError::ServerError)?;
+        Ok((
+            guard.auth_codes.len(),
+            guard.refresh_tokens.len(),
+            guard.keys.len(),
+        ))
     }
 
     /// Return the `OpenID` Connect Discovery 1.0 document.
@@ -699,6 +885,7 @@ impl OidcProvider {
         now: Timestamp,
     ) -> Result<Zeroizing<String>, OidcError> {
         let mut guard = self.state.write().map_err(|_| OidcError::ServerError)?;
+        guard.observe_now_and_prune(now);
         let client = guard
             .clients
             .get(&req.client_id)
@@ -734,9 +921,9 @@ impl OidcProvider {
                 code_challenge: req.code_challenge.clone(),
                 subject,
                 expires_at: now + self.config.auth_code_ttl,
-                consumed: false,
             },
         );
+        guard.auth_code_queue.push_back(digest);
         Ok(code)
     }
 
@@ -755,6 +942,7 @@ impl OidcProvider {
         now: Timestamp,
     ) -> Result<TokenResponse, OidcError> {
         let mut guard = self.state.write().map_err(|_| OidcError::ServerError)?;
+        guard.observe_now_and_prune(now);
         let client = guard
             .clients
             .get(client_id)
@@ -764,30 +952,37 @@ impl OidcProvider {
         verify_client_auth(&client, client_secret, &self.config.digest_key)?;
 
         let code_digest = keyed_digest(&self.config.digest_key, "oidc_auth_code", code);
-        let record = guard
-            .auth_codes
-            .get_mut(&code_digest)
-            .ok_or(OidcError::InvalidGrant)?;
-
-        if record.consumed || record.expires_at <= now {
-            return Err(OidcError::InvalidGrant);
-        }
-        if record.client_id != client_id || record.redirect_uri != redirect_uri {
-            return Err(OidcError::InvalidGrant);
-        }
-        if let Some(expected_challenge) = &record.code_challenge {
-            let verifier = code_verifier.ok_or(OidcError::InvalidGrant)?;
-            if !verify_pkce_s256(verifier, expected_challenge) {
+        {
+            let record = guard
+                .auth_codes
+                .get(&code_digest)
+                .ok_or(OidcError::InvalidGrant)?;
+            if record.expires_at <= now {
+                guard.auth_codes.remove(&code_digest);
                 return Err(OidcError::InvalidGrant);
+            }
+            if record.client_id != client_id || record.redirect_uri != redirect_uri {
+                return Err(OidcError::InvalidGrant);
+            }
+            if let Some(expected_challenge) = &record.code_challenge {
+                let verifier = code_verifier.ok_or(OidcError::InvalidGrant)?;
+                if !verify_pkce_s256(verifier, expected_challenge) {
+                    return Err(OidcError::InvalidGrant);
+                }
             }
         }
 
-        record.consumed = true;
-        let scope = record.scope.clone();
-        let nonce = record.nonce.clone();
-        let subject = record.subject.clone();
+        let record = guard
+            .auth_codes
+            .remove(&code_digest)
+            .ok_or(OidcError::InvalidGrant)?;
+        let scope = record.scope;
+        let nonce = record.nonce;
+        let subject = record.subject;
+        let scopes: HashSet<&str> = scope.split_whitespace().collect();
+        let email_claim = scopes.contains("email").then(|| subject.email.clone());
 
-        let signing = guard.keys.first().ok_or(OidcError::ServerError)?;
+        let signing = guard.keys.first_mut().ok_or(OidcError::ServerError)?;
         let access_token = sign_jwt(
             signing,
             &VerifiedClaims {
@@ -796,9 +991,10 @@ impl OidcProvider {
                 aud: Audience::Single(client.client_id.clone()),
                 exp: (now + self.config.access_token_ttl).unix_timestamp(),
                 iat: now.unix_timestamp(),
+                nbf: None,
                 jti: Some(Id::now_v7().to_string()),
                 nonce: None,
-                email: Some(subject.email.clone()),
+                email: email_claim.clone(),
                 tenant_id: Some(subject.tenant_id.to_string()),
                 scope: Some(scope.clone()),
                 client_id: Some(client.client_id.clone()),
@@ -806,7 +1002,6 @@ impl OidcProvider {
             },
         )?;
 
-        let scopes: HashSet<&str> = scope.split_whitespace().collect();
         let id_token = if scopes.contains("openid") {
             Some(sign_jwt(
                 signing,
@@ -816,9 +1011,10 @@ impl OidcProvider {
                     aud: Audience::Single(client.client_id.clone()),
                     exp: (now + self.config.id_token_ttl).unix_timestamp(),
                     iat: now.unix_timestamp(),
+                    nbf: None,
                     jti: Some(Id::now_v7().to_string()),
                     nonce,
-                    email: scopes.contains("email").then(|| subject.email.clone()),
+                    email: email_claim,
                     tenant_id: Some(subject.tenant_id.to_string()),
                     scope: None,
                     client_id: Some(client.client_id.clone()),
@@ -832,21 +1028,14 @@ impl OidcProvider {
         let refresh_token = if scopes.contains("offline_access")
             && client.grant_types.contains(&GrantType::RefreshToken)
         {
-            let rt = random_token("vsr")?;
-            let rt_digest = keyed_digest(&self.config.digest_key, "oidc_refresh_token", &rt);
-            guard.refresh_tokens.insert(
-                rt_digest,
-                RefreshTokenRecord {
-                    family_id: Id::now_v7(),
-                    client_id: client.client_id,
-                    scope: scope.clone(),
-                    subject,
-                    expires_at: now + self.config.refresh_token_ttl,
-                    rotated: false,
-                    revoked: false,
-                },
-            );
-            Some(rt.to_string())
+            Some(guard.insert_refresh_token(
+                &self.config.digest_key,
+                Id::now_v7(),
+                client.client_id,
+                scope.clone(),
+                subject,
+                now + self.config.refresh_token_ttl,
+            )?)
         } else {
             None
         };
@@ -877,6 +1066,7 @@ impl OidcProvider {
         now: Timestamp,
     ) -> Result<TokenResponse, OidcError> {
         let mut guard = self.state.write().map_err(|_| OidcError::ServerError)?;
+        guard.observe_now_and_prune(now);
         let client = guard
             .clients
             .get(client_id)
@@ -889,7 +1079,7 @@ impl OidcProvider {
         verify_client_auth(&client, client_secret, &self.config.digest_key)?;
 
         let rt_digest = keyed_digest(&self.config.digest_key, "oidc_refresh_token", refresh_token);
-        let (family_id, reuse_detected, valid_scope, subject) = {
+        let (family_id, reuse_detected, grant_scope, valid_scope, subject) = {
             let record = guard
                 .refresh_tokens
                 .get_mut(&rt_digest)
@@ -902,33 +1092,38 @@ impl OidcProvider {
                     record.family_id,
                     true,
                     String::new(),
+                    String::new(),
                     record.subject.clone(),
                 )
             } else {
                 let allowed: Vec<String> = record
-                    .scope
+                    .grant_scope
                     .split_whitespace()
                     .map(ToOwned::to_owned)
                     .collect();
                 let next_scope = match requested_scope {
                     Some(req) if !req.trim().is_empty() => validate_scopes(req, &allowed)?,
-                    _ => record.scope.clone(),
+                    _ => record.grant_scope.clone(),
                 };
                 record.rotated = true;
-                (record.family_id, false, next_scope, record.subject.clone())
+                (
+                    record.family_id,
+                    false,
+                    record.grant_scope.clone(),
+                    next_scope,
+                    record.subject.clone(),
+                )
             }
         };
 
         if reuse_detected {
-            for entry in guard.refresh_tokens.values_mut() {
-                if entry.family_id == family_id {
-                    entry.revoked = true;
-                }
-            }
+            guard.revoke_family(family_id);
             return Err(OidcError::InvalidGrant);
         }
 
-        let signing = guard.keys.first().ok_or(OidcError::ServerError)?;
+        let scopes: HashSet<&str> = valid_scope.split_whitespace().collect();
+        let email_claim = scopes.contains("email").then(|| subject.email.clone());
+        let signing = guard.keys.first_mut().ok_or(OidcError::ServerError)?;
         let access_token = sign_jwt(
             signing,
             &VerifiedClaims {
@@ -937,9 +1132,10 @@ impl OidcProvider {
                 aud: Audience::Single(client.client_id.clone()),
                 exp: (now + self.config.access_token_ttl).unix_timestamp(),
                 iat: now.unix_timestamp(),
+                nbf: None,
                 jti: Some(Id::now_v7().to_string()),
                 nonce: None,
-                email: Some(subject.email.clone()),
+                email: email_claim,
                 tenant_id: Some(subject.tenant_id.to_string()),
                 scope: Some(valid_scope.clone()),
                 client_id: Some(client.client_id.clone()),
@@ -947,20 +1143,14 @@ impl OidcProvider {
             },
         )?;
 
-        let next_rt = random_token("vsr")?;
-        let next_digest = keyed_digest(&self.config.digest_key, "oidc_refresh_token", &next_rt);
-        guard.refresh_tokens.insert(
-            next_digest,
-            RefreshTokenRecord {
-                family_id,
-                client_id: client.client_id,
-                scope: valid_scope.clone(),
-                subject,
-                expires_at: now + self.config.refresh_token_ttl,
-                rotated: false,
-                revoked: false,
-            },
-        );
+        let next_rt = guard.insert_refresh_token(
+            &self.config.digest_key,
+            family_id,
+            client.client_id,
+            grant_scope,
+            subject,
+            now + self.config.refresh_token_ttl,
+        )?;
 
         Ok(TokenResponse {
             access_token,
@@ -968,7 +1158,7 @@ impl OidcProvider {
             expires_in: self.config.access_token_ttl.whole_seconds(),
             scope: valid_scope,
             id_token: None,
-            refresh_token: Some(next_rt.to_string()),
+            refresh_token: Some(next_rt),
         })
     }
 
@@ -984,24 +1174,26 @@ impl OidcProvider {
         requested_scope: Option<&str>,
         now: Timestamp,
     ) -> Result<TokenResponse, OidcError> {
-        let guard = self.state.read().map_err(|_| OidcError::ServerError)?;
+        let mut guard = self.state.write().map_err(|_| OidcError::ServerError)?;
+        guard.observe_now_and_prune(now);
         let client = guard
             .clients
             .get(client_id)
-            .ok_or(OidcError::InvalidClient)?;
+            .ok_or(OidcError::InvalidClient)?
+            .clone();
 
         if !client.is_confidential() || !client.grant_types.contains(&GrantType::ClientCredentials)
         {
             return Err(OidcError::UnauthorizedClient);
         }
-        verify_client_auth(client, Some(client_secret), &self.config.digest_key)?;
+        verify_client_auth(&client, Some(client_secret), &self.config.digest_key)?;
 
         let granted_scope = match requested_scope {
             Some(req) if !req.trim().is_empty() => validate_scopes(req, &client.allowed_scopes)?,
             _ => client.allowed_scopes.join(" "),
         };
 
-        let signing = guard.keys.first().ok_or(OidcError::ServerError)?;
+        let signing = guard.keys.first_mut().ok_or(OidcError::ServerError)?;
         let access_token = sign_jwt(
             signing,
             &VerifiedClaims {
@@ -1010,6 +1202,7 @@ impl OidcProvider {
                 aud: Audience::Single(client.client_id.clone()),
                 exp: (now + self.config.access_token_ttl).unix_timestamp(),
                 iat: now.unix_timestamp(),
+                nbf: None,
                 jti: Some(Id::now_v7().to_string()),
                 nonce: None,
                 email: None,
@@ -1041,9 +1234,10 @@ impl OidcProvider {
         now: Timestamp,
     ) -> Result<UserInfoResponse, OidcError> {
         let claims = self.verify_access_token(access_token, now)?;
+        let email = claims.has_scope("email").then_some(claims.email).flatten();
         Ok(UserInfoResponse {
             sub: claims.sub,
-            email: claims.email,
+            email,
             tenant_id: claims.tenant_id,
             scope: claims.scope,
         })
@@ -1083,7 +1277,7 @@ impl OidcProvider {
                 active: true,
                 sub: Some(rec.subject.user_id.to_string()),
                 client_id: Some(rec.client_id.clone()),
-                scope: Some(rec.scope.clone()),
+                scope: Some(rec.grant_scope.clone()),
                 iss: Some(self.config.issuer.clone()),
                 exp: Some(rec.expires_at.unix_timestamp()),
                 iat: None,
@@ -1108,16 +1302,13 @@ impl OidcProvider {
     /// # Errors
     /// Returns [`OidcError::ServerError`] on lock poison.
     pub fn revoke(&self, token: &str, now: Timestamp) -> Result<(), OidcError> {
-        // 1. Try revoking as a refresh token (revokes entire family).
+        // 1. Try revoking as a refresh token (revokes entire family via family index).
         let rt_digest = keyed_digest(&self.config.digest_key, "oidc_refresh_token", token);
         {
             let mut guard = self.state.write().map_err(|_| OidcError::ServerError)?;
+            guard.observe_now_and_prune(now);
             if let Some(family_id) = guard.refresh_tokens.get(&rt_digest).map(|r| r.family_id) {
-                for entry in guard.refresh_tokens.values_mut() {
-                    if entry.family_id == family_id {
-                        entry.revoked = true;
-                    }
-                }
+                guard.revoke_family(family_id);
                 return Ok(());
             }
         }
@@ -1127,9 +1318,9 @@ impl OidcProvider {
             && let Some(jti) = claims.jti
         {
             let mut guard = self.state.write().map_err(|_| OidcError::ServerError)?;
-            let now_ts = now.unix_timestamp();
-            guard.revoked_jtis.retain(|_, exp| *exp > now_ts);
-            guard.revoked_jtis.insert(jti, claims.exp);
+            guard.observe_now_and_prune(now);
+            guard.revoked_jtis.insert(jti.clone(), claims.exp);
+            guard.revoked_jti_queue.push_back(jti);
         }
 
         Ok(())
@@ -1143,14 +1334,12 @@ impl OidcProvider {
         let jwks = self.jwks()?;
         let verifier = TokenVerifier::from_jwks(&jwks)
             .map_err(|_| OidcError::ServerError)?
-            .require_issuer(&self.config.issuer);
+            .require_issuer(&self.config.issuer)
+            .require_token_use("access");
         let claims = verifier
             .verify(token, now)
             .map_err(|_| OidcError::InvalidToken)?;
 
-        if claims.token_use.as_deref() != Some("access") {
-            return Err(OidcError::InvalidToken);
-        }
         if let Some(jti) = &claims.jti {
             let guard = self.state.read().map_err(|_| OidcError::ServerError)?;
             if guard.revoked_jtis.contains_key(jti) {
@@ -1206,6 +1395,7 @@ fn generate_es384_signing_key() -> Result<SigningKeyEntry, OidcError> {
         kid,
         signing_key: ActiveSigningKey::Es384(signing_key),
         jwk,
+        retained_until: None,
     })
 }
 
@@ -1235,10 +1425,17 @@ fn generate_ed25519_signing_key() -> Result<SigningKeyEntry, OidcError> {
         kid,
         signing_key: ActiveSigningKey::Ed25519(signing_key),
         jwk,
+        retained_until: None,
     })
 }
 
-fn sign_jwt(entry: &SigningKeyEntry, claims: &VerifiedClaims) -> Result<String, OidcError> {
+fn sign_jwt(entry: &mut SigningKeyEntry, claims: &VerifiedClaims) -> Result<String, OidcError> {
+    let retain_until = claims.exp.saturating_add(KEY_RETENTION_SKEW_SECS);
+    entry.retained_until = Some(
+        entry
+            .retained_until
+            .map_or(retain_until, |prev| prev.max(retain_until)),
+    );
     let header = serde_json::json!({
         "alg": entry.alg.as_str(),
         "typ": "JWT",

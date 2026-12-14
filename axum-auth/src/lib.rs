@@ -23,7 +23,13 @@ use axum::{
 };
 use serde_json::json;
 use tokio::sync::RwLock;
-use vaelx_auth::{ApiKeys, Auth, Policy, SessionCache, hash_password, verify_password};
+#[cfg(feature = "apikeys")]
+use vaelx_auth::ApiKeys;
+#[cfg(feature = "session")]
+use vaelx_auth::SessionCache;
+use vaelx_auth::{Auth, Policy};
+#[cfg(feature = "password")]
+use vaelx_auth::{hash_password, verify_password};
 use vaelx_auth_core::{ApiKeySummary, AuthError, AuthStore, EffectiveAccess, Id, Timestamp};
 pub use vaelx_auth_core::{
     AuditHook, AuditHookEvent, AuditHookMode, AuditTraceContext, NoopAuditHook,
@@ -67,6 +73,7 @@ pub struct AxumAuth {
     tenant_id: Id,
     digest_key: Arc<Zeroizing<[u8; 32]>>,
     policy: Policy,
+    #[cfg(feature = "session")]
     session_cache: Arc<SessionCache>,
     session_cookie: String,
     pub(crate) cookie_secure: bool,
@@ -106,6 +113,7 @@ impl AxumAuth {
             tenant_id,
             digest_key: Arc::new(Zeroizing::new(digest_key)),
             policy,
+            #[cfg(feature = "session")]
             session_cache: Arc::new(SessionCache::new(std::time::Duration::from_secs(5))),
             session_cookie: DEFAULT_SESSION_COOKIE.to_owned(),
             cookie_secure: true,
@@ -236,8 +244,11 @@ impl AxumAuth {
     pub fn engine(&self) -> Auth<'_, SharedAuthStore> {
         let mut engine = Auth::new(&self.store, **self.digest_key, self.policy)
             .auditing(self.auditing)
-            .audit_hook_mode(self.audit_hook_mode)
-            .session_cache(Arc::clone(&self.session_cache));
+            .audit_hook_mode(self.audit_hook_mode);
+        #[cfg(feature = "session")]
+        {
+            engine = engine.session_cache(Arc::clone(&self.session_cache));
+        }
         if let Some(ref hook) = self.audit_hook {
             engine = engine.audit_hook(Arc::clone(hook));
         }
@@ -247,7 +258,8 @@ impl AxumAuth {
         engine
     }
 
-    /// Returns an [`ApiKeys`] verifier/issuer when API keys are configured.
+    /// Returns an `ApiKeys` verifier/issuer when API keys are configured.
+    #[cfg(feature = "apikeys")]
     #[must_use]
     pub fn api_keys_client(&self) -> Option<ApiKeys<'_, SharedAuthStore>> {
         let prefix = self.api_key_prefix.as_deref()?;
@@ -342,6 +354,7 @@ impl AxumAuth {
     ///
     /// # Errors
     /// Returns [`AuthError`] on unexpected store failures.
+    #[cfg(feature = "session")]
     pub async fn authenticate_session_cookie(
         &self,
         raw_cookie: &str,
@@ -371,6 +384,7 @@ impl AxumAuth {
     ///
     /// # Errors
     /// Returns [`AuthError`] on unexpected store failures.
+    #[cfg(feature = "apikeys")]
     pub async fn authenticate_api_key(
         &self,
         raw_key: &str,
@@ -403,16 +417,19 @@ impl AxumAuth {
         &self,
         headers: &HeaderMap,
     ) -> Result<Option<AuthenticatedUser>, AuthError> {
+        #[cfg(feature = "session")]
         if let Some(cookie) = extract_cookie(headers, &self.session_cookie)
             && let Some(user) = self.authenticate_session_cookie(cookie).await?
         {
             return Ok(Some(user));
         }
+        #[cfg(feature = "apikeys")]
         if let Some(raw_key) = extract_api_key(headers)
             && let Some(user) = self.authenticate_api_key(raw_key).await?
         {
             return Ok(Some(user));
         }
+        let _ = headers;
         Ok(None)
     }
 
@@ -462,6 +479,7 @@ impl AxumAuth {
     ///
     /// # Errors
     /// Returns [`AuthError::Invalid`] if the password fails validation.
+    #[cfg(feature = "password")]
     pub async fn hash_password(&self, password: Zeroizing<String>) -> Result<String, AuthError> {
         tokio::task::spawn_blocking(move || hash_password(password.as_bytes()))
             .await
@@ -472,6 +490,7 @@ impl AxumAuth {
     ///
     /// # Errors
     /// Returns [`AuthError::Store`] if the blocking worker fails.
+    #[cfg(feature = "password")]
     pub async fn verify_password(
         &self,
         password: Zeroizing<String>,
@@ -605,6 +624,7 @@ where
     }
 }
 
+#[cfg(feature = "session")]
 pub(crate) fn extract_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
     for raw in headers.get_all(header::COOKIE) {
         let Ok(text) = raw.to_str() else {
@@ -623,6 +643,7 @@ pub(crate) fn extract_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> O
     None
 }
 
+#[cfg(feature = "apikeys")]
 fn extract_api_key(headers: &HeaderMap) -> Option<&str> {
     if let Some(raw) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
         let trimmed = raw.trim();

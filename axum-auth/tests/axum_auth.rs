@@ -1,4 +1,5 @@
 #![allow(missing_docs)]
+#![cfg(all(feature = "password", feature = "session", feature = "apikeys"))]
 
 use std::sync::Arc;
 

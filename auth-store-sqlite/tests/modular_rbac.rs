@@ -51,6 +51,16 @@ async fn conditional_auth_modules_upgrade_incrementally_and_disable_non_destruct
         .create_tenant(tenant_id, "core-only", now)
         .await
         .expect("create_tenant works without auth_role table");
+    assert_eq!(
+        store_core.create_role(Id::now_v7(), tenant_id, "dev").await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(
+        store_core
+            .create_group(Id::now_v7(), tenant_id, "ops", now)
+            .await,
+        Err(AuthError::Unsupported)
+    );
     assert!(
         !store_core
             .has_role(tenant_id, Id::now_v7(), "admin")
@@ -73,18 +83,42 @@ async fn conditional_auth_modules_upgrade_incrementally_and_disable_non_destruct
     assert!(table_exists(&provider, "auth_api_key").await);
 
     let store_expanded = SqliteStore::with_modules(provider.clone(), expanded);
+    let seeded_roles = store_expanded
+        .list_roles(tenant_id)
+        .await
+        .expect("seeded roles for existing tenant");
+    assert_eq!(
+        seeded_roles
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["admin", "member", "owner"]
+    );
+    let original_admin_id = seeded_roles[0].id;
     let grp_id = Id::now_v7();
     store_expanded
         .create_group(grp_id, tenant_id, "secops", now)
         .await
         .expect("create group after module upgrade");
 
-    // Step 3: disable groups -> migration succeeds and preserves auth_group data.
+    // Step 3: disable groups -> migration succeeds and preserves auth_group data, while group writes return Unsupported.
     let no_groups = expanded.with_groups(false);
     migrate_with_modules(&provider, no_groups)
         .await
         .expect("re-run with groups disabled succeeds non-destructively");
     assert!(table_exists(&provider, "auth_group").await);
+    let store_no_groups = SqliteStore::with_modules(provider.clone(), no_groups);
+    assert_eq!(
+        store_no_groups
+            .create_group(Id::now_v7(), tenant_id, "blocked", now)
+            .await,
+        Err(AuthError::Unsupported)
+    );
+    let roles_after_rerun = store_no_groups
+        .list_roles(tenant_id)
+        .await
+        .expect("roles preserved");
+    assert_eq!(roles_after_rerun[0].id, original_admin_id);
     assert_eq!(
         store_expanded
             .list_groups(tenant_id)
@@ -319,4 +353,350 @@ async fn api_key_listing_and_core_only_module_rejection_work() {
         core_store.list_user_api_keys(tenant_a, user_id).await,
         Err(AuthError::Unsupported)
     );
+}
+
+#[tokio::test]
+async fn duplicate_membership_conflicts_and_invitation_reconciles() {
+    let store = open_memory().await.expect("open memory store");
+    let now = Timestamp::now_utc();
+    let (tenant_a, _, user_id, _, user) = setup_tenant_and_user(&store, now).await;
+
+    assert_eq!(
+        store
+            .create_membership(
+                &Membership {
+                    id: Id::now_v7(),
+                    tenant_id: tenant_a,
+                    user_id,
+                    status: MembershipStatus::Active,
+                },
+                None,
+                now,
+            )
+            .await,
+        Err(AuthError::Conflict)
+    );
+
+    let role_id = Id::now_v7();
+    store
+        .create_role(role_id, tenant_a, "billing")
+        .await
+        .expect("role");
+    let invite_digest = [0x44_u8; 32];
+    store
+        .create_invitation(
+            &vaelx_auth_core::Invitation {
+                id: Id::now_v7(),
+                tenant_id: tenant_a,
+                email: user.email.clone(),
+                token_digest: invite_digest.to_vec(),
+                role_ids: vec![role_id],
+                expires_at: now + time::Duration::hours(1),
+            },
+            None,
+            now,
+        )
+        .await
+        .expect("create invite");
+    let reconciled = store
+        .accept_invitation(Id::now_v7(), &invite_digest, None, now)
+        .await
+        .expect("accept invitation reconciles existing membership");
+    assert_eq!(reconciled.user_id, user_id);
+    assert!(
+        store
+            .has_role(tenant_a, user_id, "billing")
+            .await
+            .expect("role assigned via reconciled membership")
+    );
+}
+
+#[cfg(feature = "social")]
+#[tokio::test]
+async fn social_only_user_and_tenant_scoping_work() {
+    let store = open_memory().await.expect("open memory store");
+    let now = Timestamp::now_utc();
+    let tenant_a = Id::now_v7();
+    let tenant_b = Id::now_v7();
+    store.create_tenant(tenant_a, "soc-a", now).await.unwrap();
+    store.create_tenant(tenant_b, "soc-b", now).await.unwrap();
+
+    // Same (provider, subject) in two distinct tenants resolves to isolated users.
+    store
+        .create_social_state(
+            b"state-a",
+            tenant_a,
+            "github",
+            now + time::Duration::minutes(5),
+            now,
+        )
+        .await
+        .unwrap();
+    let sess_a = store
+        .complete_social_sign_in(
+            b"state-a",
+            tenant_a,
+            "github",
+            "sub-123",
+            "sam@example.test",
+            false,
+            Id::now_v7(),
+            b"sess-a",
+            now + time::Duration::hours(1),
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .create_social_state(
+            b"state-b",
+            tenant_b,
+            "github",
+            now + time::Duration::minutes(5),
+            now,
+        )
+        .await
+        .unwrap();
+    let sess_b = store
+        .complete_social_sign_in(
+            b"state-b",
+            tenant_b,
+            "github",
+            "sub-123",
+            "sam@example.test",
+            true,
+            Id::now_v7(),
+            b"sess-b",
+            now + time::Duration::hours(1),
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_ne!(sess_a.user_id, sess_b.user_id);
+
+    verify_social_user_one_time_flows(&store, sess_a.user_id, now).await;
+
+    // Deleting user clears social identity so re-sign-up in tenant_a succeeds with a fresh user ID.
+    store.delete_user(sess_a.user_id, None, now).await.unwrap();
+    store
+        .create_social_state(
+            b"state-a2",
+            tenant_a,
+            "github",
+            now + time::Duration::minutes(5),
+            now,
+        )
+        .await
+        .unwrap();
+    let resigned = store
+        .complete_social_sign_in(
+            b"state-a2",
+            tenant_a,
+            "github",
+            "sub-123",
+            "sam@example.test",
+            true,
+            Id::now_v7(),
+            b"sess-a2",
+            now + time::Duration::hours(1),
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_ne!(resigned.user_id, sess_a.user_id);
+}
+
+async fn verify_social_user_one_time_flows(store: &SqliteStore, user_id: Id, now: Timestamp) {
+    store
+        .create_one_time(
+            &vaelx_auth_core::OneTime {
+                id: Id::now_v7(),
+                user_id,
+                purpose: vaelx_auth_core::Purpose::VerifyEmail,
+                token_digest: b"verify-social".to_vec(),
+                expires_at: now + time::Duration::minutes(5),
+            },
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .consume_one_time(
+                vaelx_auth_core::Purpose::VerifyEmail,
+                b"verify-social",
+                None,
+                None,
+                now
+            )
+            .await
+            .unwrap(),
+        user_id
+    );
+    store
+        .create_one_time(
+            &vaelx_auth_core::OneTime {
+                id: Id::now_v7(),
+                user_id,
+                purpose: vaelx_auth_core::Purpose::EmailOtp,
+                token_digest: b"otp-social".to_vec(),
+                expires_at: now + time::Duration::minutes(5),
+            },
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+    let otp_session = store
+        .complete_email_sign_in(
+            b"otp-social",
+            Id::now_v7(),
+            b"sess-otp",
+            now + time::Duration::hours(1),
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(otp_session.user_id, user_id);
+
+    let reset_hash = hash_password(b"new social password 123").unwrap();
+    store
+        .create_one_time(
+            &vaelx_auth_core::OneTime {
+                id: Id::now_v7(),
+                user_id,
+                purpose: vaelx_auth_core::Purpose::ResetPassword,
+                token_digest: b"reset-social".to_vec(),
+                expires_at: now + time::Duration::minutes(5),
+            },
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .consume_one_time(
+                vaelx_auth_core::Purpose::ResetPassword,
+                b"reset-social",
+                Some(&reset_hash),
+                None,
+                now,
+            )
+            .await
+            .unwrap(),
+        user_id
+    );
+    assert_eq!(
+        store.password(user_id).await.unwrap().password_hash,
+        reset_hash
+    );
+}
+
+#[tokio::test]
+async fn v1_to_v2_migration_upgrade_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let v1_path = dir.path().join("v1_to_v2.sqlite");
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(&v1_path).max_connections(1))
+        .await
+        .unwrap();
+    let backend =
+        neotales_migration_sqlite::SqliteBackend::new("auth_schema_history", 5_000).unwrap();
+    for spec in vaelx_auth_store_sqlite::schema::module_specs(AuthModules::all()) {
+        let v1 = neotales_migration::Migration::new(1, spec.name, spec.sql, None).unwrap();
+        let col = neotales_migration::Migrations::new(vec![v1]).unwrap();
+        backend
+            .up_with_pool(
+                &pool,
+                spec.name,
+                &col,
+                spec.fingerprint,
+                spec.managed_objects,
+            )
+            .await
+            .unwrap();
+    }
+    migrate_with_modules(&pool, AuthModules::all())
+        .await
+        .expect("v1 -> v2 migration upgrade must succeed without fingerprint mismatch");
+    let challenge_cols = pool
+        .fetch_scalar_async(
+            "SELECT count(*) FROM pragma_table_info('auth_webauthn_challenge') WHERE name IN ('attempt_count','replacement_password_hash')",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(challenge_cols, Value::I64(2));
+}
+
+#[tokio::test]
+async fn api_key_rotation_attenuates_scopes_atomically() {
+    let store = open_memory().await.expect("open memory store");
+    let now = Timestamp::now_utc();
+    let (_, _, _, _, user) = setup_tenant_and_user(&store, now).await;
+    let keys = ApiKeys::new(&store, [0x22_u8; 32], Some("vsp")).unwrap();
+    let auth = Auth::new(&store, [0x22_u8; 32], Policy::default());
+    let issued = auth
+        .issue_direct_session(user.tenant_id, user.id, now)
+        .await
+        .unwrap();
+    let session = auth
+        .resolve_session(issued.token().expose(), now)
+        .await
+        .unwrap();
+    let raw_secret = keys
+        .issue(
+            &user,
+            vec!["billing:read".into(), "docs:read".into()],
+            now + time::Duration::hours(2),
+            now,
+        )
+        .await
+        .unwrap();
+    let listed = keys.list(&user).await.unwrap();
+    let old_id = listed[0].id;
+
+    // Non-overlapping escalation fails without revoking old key.
+    assert_eq!(
+        keys.rotate(
+            &session,
+            &user,
+            old_id,
+            vec!["admin:write".into()],
+            now + time::Duration::hours(2),
+            now,
+        )
+        .await
+        .unwrap_err(),
+        AuthError::Invalid
+    );
+    assert_eq!(
+        keys.lookup(raw_secret.expose(), now).await.unwrap().id,
+        old_id
+    );
+
+    // Partial overlap attenuates silently to intersection, revokes old key, and keeps new key working.
+    let (rotated_key, rotated_secret) = keys
+        .rotate(
+            &session,
+            &user,
+            old_id,
+            vec!["billing:read".into(), "admin:write".into()],
+            now + time::Duration::hours(4),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated_key.scopes, vec!["billing:read".to_owned()]);
+    assert_eq!(
+        keys.lookup(raw_secret.expose(), now).await.unwrap_err(),
+        AuthError::Unauthorized
+    );
+    let looked = keys.lookup(rotated_secret.expose(), now).await.unwrap();
+    assert_eq!(looked.scopes, vec!["billing:read".to_owned()]);
 }

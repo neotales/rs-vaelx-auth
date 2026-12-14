@@ -78,10 +78,18 @@ impl AuthStore for SharedAuthStore {
         user: Id,
         tenant: Id,
         expected_hash: &str,
+        replacement_hash: Option<&str>,
         expires: Timestamp,
     ) -> Result<(), AuthError> {
         self.0
-            .create_mfa_pending(digest, user, tenant, expected_hash, expires)
+            .create_mfa_pending(
+                digest,
+                user,
+                tenant,
+                expected_hash,
+                replacement_hash,
+                expires,
+            )
             .await
     }
 
@@ -90,15 +98,34 @@ impl AuthStore for SharedAuthStore {
         digest: &[u8],
         session: &Session,
         recovery_digest: Option<&[u8]>,
+        audit: Option<AuditEvent>,
         now: Timestamp,
     ) -> Result<(), AuthError> {
         self.0
-            .complete_mfa_login(digest, session, recovery_digest, now)
+            .complete_mfa_login(digest, session, recovery_digest, audit, now)
+            .await
+    }
+
+    async fn record_mfa_failure(
+        &self,
+        digest: &[u8],
+        max_attempts: i32,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+        until: Timestamp,
+        limit: i32,
+    ) -> Result<(), AuthError> {
+        self.0
+            .record_mfa_failure(digest, max_attempts, audit, now, until, limit)
             .await
     }
 
     async fn mfa_pending_user(&self, digest: &[u8], now: Timestamp) -> Result<Id, AuthError> {
         self.0.mfa_pending_user(digest, now).await
+    }
+
+    fn supports_passkeys(&self) -> bool {
+        self.0.supports_passkeys()
     }
 
     async fn save_passkey_ceremony(
@@ -597,6 +624,19 @@ impl AuthStore for SharedAuthStore {
         self.0.effective_access(tenant, user).await
     }
 
+    async fn rotate_api_key(
+        &self,
+        user: Id,
+        old_key: Id,
+        new_key: &ApiKey,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<ApiKey, AuthError> {
+        self.0
+            .rotate_api_key(user, old_key, new_key, audit, now)
+            .await
+    }
+
     async fn list_user_api_keys(
         &self,
         tenant: Id,
@@ -627,12 +667,8 @@ pub fn auth_migration_modules(
                   fingerprint: &str,
                   objects: Vec<&str>,
                   dialect: neotales_dbapi::Dialect,
-                  sql: &str|
+                  col: neotales_migration::Migrations|
      -> Result<(), MigrationRegistryError> {
-        let mig = neotales_migration::Migration::new(1, name, sql, None)
-            .map_err(|_| MigrationRegistryError::InvalidModule(name.to_owned()))?;
-        let col = neotales_migration::Migrations::new(vec![mig])
-            .map_err(|_| MigrationRegistryError::InvalidModule(name.to_owned()))?;
         if let Some(existing) = entries.iter_mut().find(|m| m.name() == name) {
             let updated = std::mem::replace(existing, MigrationModule::new(name, fingerprint)?)
                 .dialect(dialect, col);
@@ -652,6 +688,9 @@ pub fn auth_migration_modules(
 
     #[cfg(feature = "sqlite")]
     for spec in vaelx_auth_store_sqlite::schema::module_specs(modules) {
+        let col = spec
+            .migrations()
+            .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
         attach(
             &mut entries,
             spec.name,
@@ -660,12 +699,15 @@ pub fn auth_migration_modules(
             spec.fingerprint,
             spec.managed_objects.to_vec(),
             neotales_dbapi::Dialect::Sqlite,
-            spec.sql,
+            col,
         )?;
     }
 
     #[cfg(feature = "postgres")]
     for spec in vaelx_auth_store_postgres::schema::module_specs(modules) {
+        let col = spec
+            .migrations()
+            .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
         attach(
             &mut entries,
             spec.name,
@@ -674,7 +716,7 @@ pub fn auth_migration_modules(
             spec.fingerprint,
             spec.managed_objects.iter().map(|(_, tbl)| *tbl).collect(),
             neotales_dbapi::Dialect::Postgres,
-            spec.sql,
+            col,
         )?;
     }
 
@@ -723,6 +765,11 @@ async fn open_from_dbapi(
             ))
         }
         neotales_dbapi::Dialect::Postgres => {
+            if cfg!(feature = "passkey") && modules.passkeys {
+                return Err(laravel::Error::msg(
+                    "vael-auth `passkey` feature is only supported on SQLite; PostgreSQL built-in store does not support passkeys",
+                ));
+            }
             #[cfg(feature = "postgres")]
             {
                 let pg_pool = manager.postgres_pool(connection).ok_or_else(|| {
@@ -748,6 +795,11 @@ async fn open_from_dbapi(
             ))
         }
         neotales_dbapi::Dialect::MySql => {
+            if cfg!(feature = "passkey") && modules.passkeys {
+                return Err(laravel::Error::msg(
+                    "vael-auth `passkey` feature is only supported on SQLite; MySQL built-in store does not support passkeys",
+                ));
+            }
             #[cfg(feature = "mysql")]
             {
                 let mysql_pool = manager.mysql_pool(connection).ok_or_else(|| {
@@ -775,6 +827,11 @@ async fn open_from_dbapi(
             ))
         }
         neotales_dbapi::Dialect::Mssql => {
+            if cfg!(feature = "passkey") && modules.passkeys {
+                return Err(laravel::Error::msg(
+                    "vael-auth `passkey` feature is only supported on SQLite; MSSQL built-in store does not support passkeys",
+                ));
+            }
             #[cfg(feature = "mssql")]
             {
                 let mssql_pool = manager.mssql_pool(connection).ok_or_else(|| {
@@ -837,6 +894,11 @@ async fn open_store_from_config(
         }
         #[cfg(feature = "postgres")]
         StoreSource::Postgres(pool) => {
+            if cfg!(feature = "passkey") && modules.passkeys {
+                return Err(laravel::Error::msg(
+                    "vael-auth `passkey` feature is only supported on SQLite; PostgreSQL built-in store does not support passkeys",
+                ));
+            }
             vaelx_auth_store_postgres::migrate_with_modules_and_ledger(pool, modules, ledger)
                 .await
                 .map_err(|err| laravel::Error::msg(format!("vael-auth postgres migrate: {err}")))?;
@@ -850,6 +912,11 @@ async fn open_store_from_config(
         }
         #[cfg(feature = "mysql")]
         StoreSource::MySql(pool) => {
+            if cfg!(feature = "passkey") && modules.passkeys {
+                return Err(laravel::Error::msg(
+                    "vael-auth `passkey` feature is only supported on SQLite; MySQL built-in store does not support passkeys",
+                ));
+            }
             vaelx_auth_store_mysql::migrate_with_modules_on_ledger(pool.as_ref(), modules, ledger)
                 .await
                 .map_err(|err| laravel::Error::msg(format!("vael-auth mysql migrate: {err}")))?;
@@ -863,6 +930,11 @@ async fn open_store_from_config(
         }
         #[cfg(feature = "mssql")]
         StoreSource::Mssql(pool) => {
+            if cfg!(feature = "passkey") && modules.passkeys {
+                return Err(laravel::Error::msg(
+                    "vael-auth `passkey` feature is only supported on SQLite; MSSQL built-in store does not support passkeys",
+                ));
+            }
             vaelx_auth_store_mssql::migrate_with_modules_and_ledger(pool.as_ref(), modules, ledger)
                 .await
                 .map_err(|err| laravel::Error::msg(format!("vael-auth mssql migrate: {err}")))?;

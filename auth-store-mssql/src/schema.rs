@@ -22,8 +22,31 @@ pub struct MssqlModuleSpec {
     pub fingerprint: &'static str,
     /// T-SQL DDL script (batches separated by `\nGO\n` when needed) applied by version `1`.
     pub sql: &'static str,
+    /// Optional schema evolution T-SQL DDL script (batches separated by `\nGO\n` when needed) applied by version `2`.
+    pub v2_sql: Option<&'static str>,
     /// Schema-qualified relations (`("dbo", table)`) owned by this module.
     pub managed_objects: &'static [(&'static str, &'static str)],
+}
+
+impl MssqlModuleSpec {
+    /// Build the ordered migration sequence (`v1`, and `v2` when present) for this module.
+    ///
+    /// # Errors
+    /// Returns [`neotales_migration::Error`] if a migration definition is malformed.
+    pub fn migrations(&self) -> Result<neotales_migration::Migrations, neotales_migration::Error> {
+        let mut list = vec![neotales_migration::Migration::new(
+            1, self.name, self.sql, None,
+        )?];
+        if let Some(v2_sql) = self.v2_sql {
+            list.push(neotales_migration::Migration::new(
+                2,
+                format!("{}_v2", self.name),
+                v2_sql,
+                None,
+            )?);
+        }
+        neotales_migration::Migrations::new(list)
+    }
 }
 
 const CORE_SQL: &str = "\
@@ -70,6 +93,24 @@ const SOCIAL_SQL: &str = "\
 CREATE TABLE dbo.auth_social_state(id VARBINARY(16) PRIMARY KEY CHECK(DATALENGTH(id)=16),tenant_id VARBINARY(16) NOT NULL REFERENCES dbo.auth_tenant(id),provider NVARCHAR(64) NOT NULL,token_digest VARBINARY(64) NOT NULL UNIQUE,expires_at BIGINT NOT NULL,consumed_at BIGINT,created_at BIGINT NOT NULL);
 CREATE TABLE dbo.auth_social_identity(provider NVARCHAR(64) NOT NULL,subject NVARCHAR(255) NOT NULL,user_id VARBINARY(16) NOT NULL REFERENCES dbo.auth_user(id),created_at BIGINT NOT NULL,PRIMARY KEY(provider,subject));
 CREATE INDEX auth_social_identity_user ON dbo.auth_social_identity(user_id);";
+
+const CORE_V2_SQL: &str = "\
+CREATE UNIQUE INDEX auth_membership_tenant_user ON dbo.auth_membership(tenant_id, user_id);";
+
+const PASSKEYS_V2_SQL: &str = "\
+ALTER TABLE dbo.auth_webauthn_challenge ADD attempt_count BIGINT NOT NULL DEFAULT 0, replacement_password_hash NVARCHAR(MAX);";
+
+const SOCIAL_V2_SQL: &str = "\
+CREATE TABLE dbo.auth_social_identity_bak(tenant_id VARBINARY(16) NOT NULL REFERENCES dbo.auth_tenant(id),provider NVARCHAR(64) NOT NULL,subject NVARCHAR(255) NOT NULL,user_id VARBINARY(16) NOT NULL REFERENCES dbo.auth_user(id),created_at BIGINT NOT NULL,PRIMARY KEY(tenant_id,provider,subject));
+GO
+INSERT INTO dbo.auth_social_identity_bak(tenant_id,provider,subject,user_id,created_at) SELECT u.tenant_id,s.provider,s.subject,s.user_id,s.created_at FROM dbo.auth_social_identity s JOIN dbo.auth_user u ON u.id=s.user_id WHERE u.deleted_at IS NULL;
+DROP TABLE dbo.auth_social_identity;
+GO
+CREATE TABLE dbo.auth_social_identity(tenant_id VARBINARY(16) NOT NULL REFERENCES dbo.auth_tenant(id),provider NVARCHAR(64) NOT NULL,subject NVARCHAR(255) NOT NULL,user_id VARBINARY(16) NOT NULL REFERENCES dbo.auth_user(id),created_at BIGINT NOT NULL,PRIMARY KEY(tenant_id,provider,subject));
+CREATE INDEX auth_social_identity_user ON dbo.auth_social_identity(user_id);
+GO
+INSERT INTO dbo.auth_social_identity(tenant_id,provider,subject,user_id,created_at) SELECT tenant_id,provider,subject,user_id,created_at FROM dbo.auth_social_identity_bak;
+DROP TABLE dbo.auth_social_identity_bak;";
 
 const CORE_OBJECTS: &[(&str, &str)] = &[
     (SCHEMA_NAME, "auth_tenant"),
@@ -120,6 +161,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MssqlModuleSpec> {
             enabled: true,
             fingerprint: CORE_FINGERPRINT,
             sql: CORE_SQL,
+            v2_sql: Some(CORE_V2_SQL),
             managed_objects: CORE_OBJECTS,
         },
         MssqlModuleSpec {
@@ -128,6 +170,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MssqlModuleSpec> {
             enabled: modules.audit,
             fingerprint: "neotales-auth/mssql/auth_audit/v1",
             sql: AUDIT_SQL,
+            v2_sql: None,
             managed_objects: AUDIT_OBJECTS,
         },
         MssqlModuleSpec {
@@ -136,6 +179,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MssqlModuleSpec> {
             enabled: modules.rbac,
             fingerprint: "neotales-auth/mssql/auth_rbac/v1",
             sql: RBAC_SQL,
+            v2_sql: None,
             managed_objects: RBAC_OBJECTS,
         },
         MssqlModuleSpec {
@@ -144,6 +188,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MssqlModuleSpec> {
             enabled: modules.groups,
             fingerprint: "neotales-auth/mssql/auth_groups/v1",
             sql: GROUPS_SQL,
+            v2_sql: None,
             managed_objects: GROUPS_OBJECTS,
         },
         MssqlModuleSpec {
@@ -152,6 +197,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MssqlModuleSpec> {
             enabled: modules.api_keys,
             fingerprint: "neotales-auth/mssql/auth_api_keys/v1",
             sql: API_KEYS_SQL,
+            v2_sql: None,
             managed_objects: API_KEY_OBJECTS,
         },
         MssqlModuleSpec {
@@ -160,14 +206,16 @@ pub fn module_specs(modules: AuthModules) -> Vec<MssqlModuleSpec> {
             enabled: modules.mfa,
             fingerprint: "neotales-auth/mssql/auth_mfa/v1",
             sql: MFA_SQL,
+            v2_sql: None,
             managed_objects: MFA_OBJECTS,
         },
         MssqlModuleSpec {
             name: "auth_passkeys",
             depends_on: &["auth_core"],
-            enabled: modules.passkeys,
+            enabled: modules.passkeys || modules.mfa,
             fingerprint: "neotales-auth/mssql/auth_passkeys/v1",
             sql: PASSKEYS_SQL,
+            v2_sql: Some(PASSKEYS_V2_SQL),
             managed_objects: PASSKEY_OBJECTS,
         },
         MssqlModuleSpec {
@@ -176,6 +224,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MssqlModuleSpec> {
             enabled: modules.social,
             fingerprint: "neotales-auth/mssql/auth_social/v1",
             sql: SOCIAL_SQL,
+            v2_sql: Some(SOCIAL_V2_SQL),
             managed_objects: SOCIAL_OBJECTS,
         },
     ]

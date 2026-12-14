@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use time::Duration;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
-use vaelx_auth::{IntoFinishedSignIn, SignInOutcome, hash_password, verify_password};
+use vaelx_auth::{SignInOutcome, hash_password, verify_password};
 use vaelx_auth_core::{AuthError, AuthStore, Id, Timestamp, User};
 use vaelx_auth_store_sqlite::{SqliteStore, open, open_memory};
 use vaelx_axum_auth::{AuthenticatedUser, AxumAuth, AxumAuthMethod, axum_auth_router};
@@ -347,12 +347,7 @@ async fn htmx_sign_in(State(auth): State<AxumAuth>, Form(form): Form<HtmxCredent
         SignInOutcome::Failed
     };
 
-    match engine
-        .call()
-        .finish_sign_in(attempt, outcome, now)
-        .await
-        .map(IntoFinishedSignIn::into_finished_sign_in)
-    {
+    match engine.call().finish_sign_in(attempt, outcome, now).await {
         Ok(vaelx_auth::FinishedSignIn::Session(issued)) => {
             let user = auth
                 .authenticate_session_cookie(issued.token().expose())

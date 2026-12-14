@@ -6,8 +6,7 @@ use neotales_dbapi_mysql::{MySqlConfig, MySqlPoolProvider};
 use neotales_migration_mysql::MySqlBackend;
 use url::Url;
 use vaelx_auth::{
-    ApiKeys, Auth, FinishedSignIn, IntoFinishedSignIn, Policy, SignInOutcome, hash_password,
-    verify_password,
+    ApiKeys, Auth, FinishedSignIn, Policy, SignInOutcome, hash_password, verify_password,
 };
 use vaelx_auth_core::{AuthError, AuthStore as _, Id, Membership, MembershipStatus, Timestamp};
 use vaelx_auth_store_mysql::open;
@@ -85,7 +84,6 @@ async fn live_mysql_auth_store_and_inspection_work() {
         )
         .await
         .expect("finish login")
-        .into_finished_sign_in()
     else {
         panic!("expected session");
     };

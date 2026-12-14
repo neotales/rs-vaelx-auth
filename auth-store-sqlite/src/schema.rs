@@ -18,8 +18,31 @@ pub struct SqliteModuleSpec {
     pub fingerprint: &'static str,
     /// DDL statements applied by version `1` of this module.
     pub sql: &'static str,
+    /// Optional schema evolution DDL statements applied by version `2` of this module.
+    pub v2_sql: Option<&'static str>,
     /// Application objects owned by this module for pre-existing schema collision checks.
     pub managed_objects: &'static [&'static str],
+}
+
+impl SqliteModuleSpec {
+    /// Build the ordered migration sequence (`v1`, and `v2` when present) for this module.
+    ///
+    /// # Errors
+    /// Returns [`neotales_migration::Error`] if a migration definition is malformed.
+    pub fn migrations(&self) -> Result<neotales_migration::Migrations, neotales_migration::Error> {
+        let mut list = vec![neotales_migration::Migration::new(
+            1, self.name, self.sql, None,
+        )?];
+        if let Some(v2_sql) = self.v2_sql {
+            list.push(neotales_migration::Migration::new(
+                2,
+                format!("{}_v2", self.name),
+                v2_sql,
+                None,
+            )?);
+        }
+        neotales_migration::Migrations::new(list)
+    }
 }
 
 const CORE_SQL: &str = "\
@@ -67,6 +90,20 @@ CREATE TABLE auth_social_state(id BLOB PRIMARY KEY CHECK(length(id)=16), tenant_
 CREATE TABLE auth_social_identity(provider TEXT NOT NULL, subject TEXT NOT NULL, user_id BLOB NOT NULL REFERENCES auth_user(id), created_at TEXT NOT NULL, PRIMARY KEY(provider,subject));
 CREATE INDEX auth_social_identity_user ON auth_social_identity(user_id);";
 
+const CORE_V2_SQL: &str = "\
+CREATE UNIQUE INDEX auth_membership_tenant_user ON auth_membership(tenant_id, user_id);";
+
+const PASSKEYS_V2_SQL: &str = "\
+ALTER TABLE auth_webauthn_challenge ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE auth_webauthn_challenge ADD COLUMN replacement_password_hash TEXT;";
+
+const SOCIAL_V2_SQL: &str = "\
+CREATE TABLE auth_social_identity_v2(tenant_id BLOB NOT NULL REFERENCES auth_tenant(id), provider TEXT NOT NULL, subject TEXT NOT NULL, user_id BLOB NOT NULL REFERENCES auth_user(id), created_at TEXT NOT NULL, PRIMARY KEY(tenant_id,provider,subject));
+INSERT INTO auth_social_identity_v2(tenant_id,provider,subject,user_id,created_at) SELECT u.tenant_id,s.provider,s.subject,s.user_id,s.created_at FROM auth_social_identity s JOIN auth_user u ON u.id=s.user_id WHERE u.deleted_at IS NULL;
+DROP TABLE auth_social_identity;
+ALTER TABLE auth_social_identity_v2 RENAME TO auth_social_identity;
+CREATE INDEX auth_social_identity_user ON auth_social_identity(user_id);";
+
 const CORE_OBJECTS: &[&str] = &[
     "auth_tenant",
     "auth_user",
@@ -76,6 +113,7 @@ const CORE_OBJECTS: &[&str] = &[
     "auth_session",
     "auth_one_time",
     "auth_membership",
+    "auth_membership_tenant_user",
 ];
 const AUDIT_OBJECTS: &[&str] = &["auth_audit", "auth_audit_no_update", "auth_audit_no_delete"];
 const RBAC_OBJECTS: &[&str] = &[
@@ -106,6 +144,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<SqliteModuleSpec> {
             enabled: true,
             fingerprint: CORE_FINGERPRINT,
             sql: CORE_SQL,
+            v2_sql: Some(CORE_V2_SQL),
             managed_objects: CORE_OBJECTS,
         },
         SqliteModuleSpec {
@@ -114,6 +153,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<SqliteModuleSpec> {
             enabled: modules.audit,
             fingerprint: "neotales-auth/sqlite/auth_audit/v1",
             sql: AUDIT_SQL,
+            v2_sql: None,
             managed_objects: AUDIT_OBJECTS,
         },
         SqliteModuleSpec {
@@ -122,6 +162,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<SqliteModuleSpec> {
             enabled: modules.rbac,
             fingerprint: "neotales-auth/sqlite/auth_rbac/v1",
             sql: RBAC_SQL,
+            v2_sql: None,
             managed_objects: RBAC_OBJECTS,
         },
         SqliteModuleSpec {
@@ -130,6 +171,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<SqliteModuleSpec> {
             enabled: modules.groups,
             fingerprint: "neotales-auth/sqlite/auth_groups/v1",
             sql: GROUPS_SQL,
+            v2_sql: None,
             managed_objects: GROUPS_OBJECTS,
         },
         SqliteModuleSpec {
@@ -138,6 +180,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<SqliteModuleSpec> {
             enabled: modules.api_keys,
             fingerprint: "neotales-auth/sqlite/auth_api_keys/v1",
             sql: API_KEYS_SQL,
+            v2_sql: None,
             managed_objects: API_KEY_OBJECTS,
         },
         SqliteModuleSpec {
@@ -146,14 +189,16 @@ pub fn module_specs(modules: AuthModules) -> Vec<SqliteModuleSpec> {
             enabled: modules.mfa,
             fingerprint: "neotales-auth/sqlite/auth_mfa/v1",
             sql: MFA_SQL,
+            v2_sql: None,
             managed_objects: MFA_OBJECTS,
         },
         SqliteModuleSpec {
             name: "auth_passkeys",
             depends_on: &["auth_core"],
-            enabled: modules.passkeys,
+            enabled: modules.passkeys || modules.mfa,
             fingerprint: "neotales-auth/sqlite/auth_passkeys/v1",
             sql: PASSKEYS_SQL,
+            v2_sql: Some(PASSKEYS_V2_SQL),
             managed_objects: PASSKEY_OBJECTS,
         },
         SqliteModuleSpec {
@@ -162,6 +207,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<SqliteModuleSpec> {
             enabled: modules.social,
             fingerprint: "neotales-auth/sqlite/auth_social/v1",
             sql: SOCIAL_SQL,
+            v2_sql: Some(SOCIAL_V2_SQL),
             managed_objects: SOCIAL_OBJECTS,
         },
     ]

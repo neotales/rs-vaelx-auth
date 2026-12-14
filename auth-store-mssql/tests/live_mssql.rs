@@ -5,8 +5,7 @@ use std::sync::Arc;
 use neotales_dbapi_mssql::{MssqlConfig, MssqlPoolProvider, MssqlTls};
 use url::Url;
 use vaelx_auth::{
-    ApiKeys, Auth, FinishedSignIn, IntoFinishedSignIn, Policy, SignInOutcome, hash_password,
-    verify_password,
+    ApiKeys, Auth, FinishedSignIn, Policy, SignInOutcome, hash_password, verify_password,
 };
 use vaelx_auth_core::{AuthError, AuthStore as _, Id, Membership, MembershipStatus, Timestamp};
 use vaelx_auth_store_mssql::open;
@@ -96,7 +95,6 @@ async fn live_mssql_auth_store_works() {
         )
         .await
         .expect("finish login")
-        .into_finished_sign_in()
     else {
         panic!("expected session");
     };

@@ -78,8 +78,8 @@ jobs:
       - name: Install cargo-audit 0.22.2
         run: cargo install cargo-audit --version 0.22.2 --locked
 
-      # `cargo audit` reads no config file. The reason and delete condition live
-      # in `deny.toml` (plus pre-0.1.0 transitive chrono RUSTSEC-2026-0543);
-      # drop entries once resolved in the 0.1.0 lockfile refresh.
+      # `cargo audit` reads no config file. The reasons and delete conditions live
+      # in `deny.toml`; keep this `--ignore` list synchronized with `deny.toml`
+      # and `release.yml`.
       - name: Check the lockfile against the advisory database
-        run: cargo audit --deny yanked --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0440 --ignore RUSTSEC-2026-0543
+        run: cargo audit --deny yanked --ignore RUSTSEC-2026-0440 --ignore RUSTSEC-2026-0543

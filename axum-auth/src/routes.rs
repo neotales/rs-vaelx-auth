@@ -1,45 +1,81 @@
 //! Relocatable Axum HTTP router for core Vael Auth session and API key endpoints.
 
+#[cfg(feature = "password")]
 use std::fmt;
 
+#[cfg(all(feature = "apikeys", feature = "session"))]
+use axum::extract::Path;
+#[cfg(any(feature = "password", feature = "session"))]
+use axum::extract::State;
+#[cfg(feature = "session")]
+use axum::http::HeaderValue;
+#[cfg(any(feature = "password", feature = "session"))]
+use axum::http::{HeaderMap, header};
+#[cfg(all(
+    feature = "session",
+    not(all(feature = "apikeys", feature = "session"))
+))]
+use axum::routing::get;
+#[cfg(any(feature = "password", feature = "session"))]
+use axum::routing::post;
+#[cfg(all(feature = "apikeys", feature = "session"))]
+use axum::routing::{delete, get};
 use axum::{
     Json, Router,
-    extract::{Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
 };
+#[cfg(any(feature = "password", all(feature = "apikeys", feature = "session")))]
 use serde::Deserialize;
-use serde_json::{Value, json};
+#[cfg(all(feature = "apikeys", feature = "session"))]
+use serde_json::Value;
+use serde_json::json;
+#[cfg(all(feature = "apikeys", feature = "session"))]
 use time::Duration;
-use vaelx_auth::{IntoFinishedSignIn, SignInOutcome, hash_password, verify_password};
-use vaelx_auth_core::{AuthError, Id, Timestamp, User};
+#[cfg(all(feature = "password", feature = "session"))]
+use vaelx_auth::{SignInOutcome, verify_dummy_password};
+#[cfg(feature = "password")]
+use vaelx_auth::{hash_password, verify_password};
+use vaelx_auth_core::AuthError;
+#[cfg(all(
+    feature = "session",
+    not(any(feature = "password", all(feature = "apikeys", feature = "session")))
+))]
+use vaelx_auth_core::{Id, Timestamp};
+#[cfg(any(feature = "password", all(feature = "apikeys", feature = "session")))]
+use vaelx_auth_core::{Id, Timestamp, User};
+#[cfg(feature = "password")]
 use zeroize::Zeroizing;
 
 use crate::AxumAuth;
 
+#[cfg(feature = "password")]
 #[derive(Deserialize)]
 #[serde(from = "String")]
 struct Password(Zeroizing<String>);
 
+#[cfg(feature = "password")]
 impl From<String> for Password {
     fn from(value: String) -> Self {
         Self(Zeroizing::new(value))
     }
 }
 
+#[cfg(feature = "password")]
 impl fmt::Debug for Password {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Password([redacted])")
     }
 }
 
+#[cfg(feature = "password")]
 #[derive(Debug, Deserialize)]
 struct CredentialsBody {
     email: String,
     password: Password,
 }
 
+#[cfg(all(feature = "apikeys", feature = "session"))]
 #[derive(Debug, Deserialize)]
 struct CreateApiKeyBody {
     #[serde(default)]
@@ -52,18 +88,22 @@ fn fail(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({ "error": msg }))).into_response()
 }
 
+#[cfg(any(feature = "password", feature = "session"))]
 fn auth_error_response(err: AuthError) -> Response {
     let (status, msg) = match err {
         AuthError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
         AuthError::Invalid => (StatusCode::BAD_REQUEST, "invalid request"),
         AuthError::NotFound => (StatusCode::NOT_FOUND, "not found"),
         AuthError::Conflict => (StatusCode::CONFLICT, "conflict"),
-        AuthError::Store => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+        AuthError::Store | AuthError::AuditDelivery => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
         AuthError::Unsupported => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
     };
     fail(status, msg)
 }
 
+#[cfg(feature = "session")]
 fn format_session_cookie(auth: &AxumAuth, token: &str, clear: bool) -> String {
     let mut text = format!(
         "{}={}; Path=/; SameSite=Lax; HttpOnly",
@@ -79,6 +119,7 @@ fn format_session_cookie(auth: &AxumAuth, token: &str, clear: bool) -> String {
     text
 }
 
+#[cfg(any(feature = "password", feature = "session"))]
 fn call_for<'a>(
     scoped: &AxumAuth,
     engine: &'a vaelx_auth::Auth<'a, crate::SharedAuthStore>,
@@ -107,6 +148,7 @@ fn call_for<'a>(
     call
 }
 
+#[cfg(feature = "password")]
 async fn sign_up(
     State(auth): State<AxumAuth>,
     headers: HeaderMap,
@@ -140,6 +182,7 @@ async fn sign_up(
     }
 }
 
+#[cfg(all(feature = "password", feature = "session"))]
 async fn sign_in(
     State(auth): State<AxumAuth>,
     headers: HeaderMap,
@@ -151,16 +194,21 @@ async fn sign_in(
     let engine = scoped.engine();
     let now = Timestamp::now_utc();
     let call = call_for(&scoped, &engine, &headers);
+    let raw_pw = body.password.0;
     let attempt = match call
         .begin_sign_in(scoped.tenant_id(), &body.email, now)
         .await
     {
         Ok(a) => a,
+        Err(AuthError::Unauthorized) => {
+            let _ =
+                tokio::task::spawn_blocking(move || verify_dummy_password(raw_pw.as_bytes())).await;
+            return auth_error_response(AuthError::Unauthorized);
+        }
         Err(err) => return auth_error_response(err),
     };
     let stored = attempt.password_hash().to_owned();
     let rehash = attempt.needs_rehash();
-    let raw_pw = body.password.0;
     let checked =
         tokio::task::spawn_blocking(move || -> Result<(bool, Option<String>), AuthError> {
             let bytes = raw_pw.as_bytes();
@@ -188,11 +236,7 @@ async fn sign_in(
     } else {
         SignInOutcome::Failed
     };
-    match call
-        .finish_sign_in(attempt, outcome, now)
-        .await
-        .map(IntoFinishedSignIn::into_finished_sign_in)
-    {
+    match call.finish_sign_in(attempt, outcome, now).await {
         Ok(vaelx_auth::FinishedSignIn::Session(issued)) => {
             let cookie = format_session_cookie(&scoped, issued.token().expose(), false);
             let mut resp =
@@ -211,6 +255,7 @@ async fn sign_in(
     }
 }
 
+#[cfg(feature = "session")]
 async fn sign_out(State(auth): State<AxumAuth>, headers: HeaderMap) -> Response {
     let Ok(scoped) = auth.resolve_for_headers(&headers).await else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant error");
@@ -228,6 +273,7 @@ async fn sign_out(State(auth): State<AxumAuth>, headers: HeaderMap) -> Response 
     resp
 }
 
+#[cfg(feature = "session")]
 async fn current_session(State(auth): State<AxumAuth>, headers: HeaderMap) -> Response {
     let Ok(scoped) = auth.resolve_for_headers(&headers).await else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant error");
@@ -262,6 +308,7 @@ async fn current_session(State(auth): State<AxumAuth>, headers: HeaderMap) -> Re
     }
 }
 
+#[cfg(all(feature = "apikeys", feature = "session"))]
 async fn create_api_key(
     State(auth): State<AxumAuth>,
     headers: HeaderMap,
@@ -303,6 +350,7 @@ async fn create_api_key(
     }
 }
 
+#[cfg(all(feature = "apikeys", feature = "session"))]
 async fn list_api_keys(State(auth): State<AxumAuth>, headers: HeaderMap) -> Response {
     let Ok(scoped) = auth.resolve_for_headers(&headers).await else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant error");
@@ -335,6 +383,7 @@ async fn list_api_keys(State(auth): State<AxumAuth>, headers: HeaderMap) -> Resp
     }
 }
 
+#[cfg(all(feature = "apikeys", feature = "session"))]
 async fn revoke_api_key(
     State(auth): State<AxumAuth>,
     Path(raw_id): Path<String>,
@@ -372,12 +421,26 @@ async fn revoke_api_key(
 ///
 /// Mount at `/` directly or behind `.nest("/auth", axum_auth_router(auth))`.
 pub fn axum_auth_router(auth: AxumAuth) -> Router {
-    Router::new()
-        .route("/sign-up", post(sign_up))
-        .route("/sign-in", post(sign_in))
-        .route("/sign-out", post(sign_out))
-        .route("/session", get(current_session))
-        .route("/api-keys", post(create_api_key).get(list_api_keys))
-        .route("/api-keys/{id}", delete(revoke_api_key))
-        .with_state(auth)
+    let mut router = Router::new();
+    #[cfg(feature = "password")]
+    {
+        router = router.route("/sign-up", post(sign_up));
+    }
+    #[cfg(all(feature = "password", feature = "session"))]
+    {
+        router = router.route("/sign-in", post(sign_in));
+    }
+    #[cfg(feature = "session")]
+    {
+        router = router
+            .route("/sign-out", post(sign_out))
+            .route("/session", get(current_session));
+    }
+    #[cfg(all(feature = "apikeys", feature = "session"))]
+    {
+        router = router
+            .route("/api-keys", post(create_api_key).get(list_api_keys))
+            .route("/api-keys/{id}", delete(revoke_api_key));
+    }
+    router.with_state(auth)
 }

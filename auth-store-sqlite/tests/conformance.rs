@@ -35,15 +35,13 @@ async fn reset_password_reports_store_when_writer_exceeds_configured_lock_budget
     let observed = std::sync::Arc::clone(&errors);
     let store = SqliteStore::new(SqlitePolicyPool::new(
         provider,
-        PoolPolicy {
-            telemetry_enabled: true,
-            observer: Some(std::sync::Arc::new(move |event| {
+        PoolPolicy::new()
+            .with_telemetry_enabled(true)
+            .with_observer(Some(std::sync::Arc::new(move |event| {
                 if let TelemetryOutcome::Error(kind) = event.outcome {
                     observed.lock().unwrap().push(kind);
                 }
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     ));
     let now = Timestamp::from_unix_timestamp(1_800_000_000).unwrap();
     let tenant = Id::now_v7();
@@ -103,9 +101,9 @@ async fn sqlite_conformance() {
     // Only stable operation/error categories: never SQL, values, or driver messages.
     let store = SqliteStore::new(SqlitePolicyPool::new(
         store.provider().clone(),
-        PoolPolicy {
-            telemetry_enabled: true,
-            observer: Some(std::sync::Arc::new(|event| {
+        PoolPolicy::new()
+            .with_telemetry_enabled(true)
+            .with_observer(Some(std::sync::Arc::new(|event| {
                 if let TelemetryOutcome::Error(kind) = event.outcome {
                     eprintln!(
                         "auth sqlite stage: {:?}, kind: {kind:?}, elapsed_ms: {}",
@@ -113,9 +111,7 @@ async fn sqlite_conformance() {
                         event.duration.as_millis()
                     );
                 }
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     ));
     let pool = SqlitePoolProvider::connect(SqliteConfig::new(path))
         .await

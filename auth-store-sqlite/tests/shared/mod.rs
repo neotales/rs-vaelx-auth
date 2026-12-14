@@ -1,8 +1,10 @@
 // Shared black-box contract: both real database adapters run this exact suite.
 use time::Duration;
+#[cfg(feature = "mfa")]
+use vaelx_auth::Secret;
 use vaelx_auth::{
-    ApiKeys, Auth, FinishedSignIn, IntoFinishedSignIn, IssuedSession, Policy, SignInOutcome,
-    hash_password, verify_password,
+    ApiKeys, Auth, FinishedSignIn, IssuedSession, Policy, SignInOutcome, hash_password,
+    verify_password,
 };
 use vaelx_auth_core::{
     AuditEvent, AuthError, AuthStore, Id, Invitation, Membership, MembershipStatus, OneTime,
@@ -49,11 +51,7 @@ pub(crate) async fn sign_in<S: AuthStore>(
     } else {
         SignInOutcome::Failed
     };
-    match auth
-        .finish_sign_in(attempt, outcome, now)
-        .await?
-        .into_finished_sign_in()
-    {
+    match auth.finish_sign_in(attempt, outcome, now).await? {
         FinishedSignIn::Session(session) => Ok(session),
         FinishedSignIn::PendingToken(_) => panic!("unexpected MFA challenge"),
     }
@@ -137,39 +135,21 @@ async fn second_factor<S: AuthStore>(store: &S) {
 
     let pending = pending_login(&auth, tenant, &user.email, now).await;
     assert!(matches!(
-        auth.finish_mfa(
-            pending.token().expose(),
-            "000000",
-            "conformance-key",
-            &key,
-            now
-        )
-        .await,
+        auth.finish_mfa(pending.expose(), "000000", "conformance-key", &key, now)
+            .await,
         Err(AuthError::Unauthorized)
     ));
     let session = auth
-        .finish_mfa(
-            pending.token().expose(),
-            "287082",
-            "conformance-key",
-            &key,
-            now,
-        )
+        .finish_mfa(pending.expose(), "287082", "conformance-key", &key, now)
         .await
         .expect("second factor");
     auth.resolve_session(session.token().expose(), now)
         .await
         .expect("MFA session");
     assert!(
-        auth.finish_mfa(
-            pending.token().expose(),
-            "287082",
-            "conformance-key",
-            &key,
-            now
-        )
-        .await
-        .is_err(),
+        auth.finish_mfa(pending.expose(), "287082", "conformance-key", &key, now)
+            .await
+            .is_err(),
         "a consumed challenge cannot be replayed"
     );
 
@@ -178,7 +158,7 @@ async fn second_factor<S: AuthStore>(store: &S) {
     assert!(!format!("{recovery:?}").contains(recovery.expose()));
     let pending = pending_login(&auth, tenant, &user.email, now).await;
     auth.finish_mfa(
-        pending.token().expose(),
+        pending.expose(),
         recovery.expose(),
         "conformance-key",
         &key,
@@ -189,7 +169,7 @@ async fn second_factor<S: AuthStore>(store: &S) {
     let pending = pending_login(&auth, tenant, &user.email, now).await;
     assert!(matches!(
         auth.finish_mfa(
-            pending.token().expose(),
+            pending.expose(),
             recovery.expose(),
             "conformance-key",
             &key,
@@ -260,14 +240,14 @@ async fn enrolled_second_factor<S: AuthStore>(store: &S) {
 
     let pending = pending_login(&auth, tenant, &user.email, now).await;
     let session = auth
-        .finish_mfa(pending.token().expose(), &code, "enrolled-key", &key, now)
+        .finish_mfa(pending.expose(), &code, "enrolled-key", &key, now)
         .await
         .expect("second factor");
     auth.resolve_session(session.token().expose(), now)
         .await
         .expect("MFA session");
     assert!(
-        auth.finish_mfa(pending.token().expose(), &code, "enrolled-key", &key, now)
+        auth.finish_mfa(pending.expose(), &code, "enrolled-key", &key, now)
             .await
             .is_err(),
         "a consumed challenge cannot be replayed"
@@ -281,7 +261,7 @@ async fn pending_login<S: AuthStore>(
     tenant: Id,
     email: &str,
     now: Timestamp,
-) -> vaelx_auth::PendingSignIn {
+) -> Secret {
     let attempt = auth
         .begin_sign_in(tenant, email, now)
         .await
@@ -297,8 +277,8 @@ async fn pending_login<S: AuthStore>(
         .await
         .expect("first factor")
     {
-        vaelx_auth::SignInResult::Pending(pending) => pending,
-        vaelx_auth::SignInResult::Session(_) => {
+        FinishedSignIn::PendingToken(pending) => pending,
+        FinishedSignIn::Session(_) => {
             panic!("an MFA account must challenge")
         }
     }

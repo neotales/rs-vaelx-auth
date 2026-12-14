@@ -17,9 +17,7 @@ use laravel::http::{Json, Request, Response};
 use serde::Serialize;
 use serde_json::{Value, json};
 use time::Duration;
-use vaelx_auth::{
-    FinishedSignIn, IntoFinishedSignIn, SignInOutcome, hash_password, verify_password,
-};
+use vaelx_auth::{FinishedSignIn, SignInOutcome, hash_password, verify_password};
 use vaelx_auth_core::User;
 use vaelx_laravel_auth::{
     AuthMethod, CsrfPolicy, Id, Timestamp, TokenKind, VaelAuth, VaelAuthConfig, VaelAuthExt,
@@ -436,12 +434,7 @@ async fn htmx_sign_in(auth: Inject<VaelAuth>, request: Request) -> Response {
         SignInOutcome::Failed
     };
 
-    match engine
-        .call()
-        .finish_sign_in(attempt, outcome, now)
-        .await
-        .map(IntoFinishedSignIn::into_finished_sign_in)
-    {
+    match engine.call().finish_sign_in(attempt, outcome, now).await {
         Ok(FinishedSignIn::Session(issued)) => {
             let user = auth
                 .authenticate_session_cookie(issued.token().expose())

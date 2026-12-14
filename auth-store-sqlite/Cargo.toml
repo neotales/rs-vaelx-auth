@@ -1,13 +1,14 @@
 [package]
 name = "vaelx-auth-store-sqlite"
 description = "SQLite AuthStore adapter over neotales-dbapi for vaelx-auth"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 readme = "README.md"
+exclude = [".github/", "RELEASE.md"]
 keywords = ["sqlite", "authentication", "dbapi", "migrations", "auth"]
 categories = ["authentication", "database"]
 
@@ -35,7 +36,7 @@ social = ["vaelx-auth-core/social"]
 oidc = ["social", "vaelx-auth-core/oidc"]
 
 [dev-dependencies]
-vaelx-auth = { workspace = true, features = ["apikeys", "email-signin", "mfa", "social"] }
+vaelx-auth = { workspace = true, features = ["password", "session", "apikeys", "email-signin", "mfa", "social"] }
 base64.workspace = true
 bcrypt = "0.19.3"
 tempfile.workspace = true

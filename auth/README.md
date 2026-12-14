@@ -20,7 +20,7 @@ Default features are `password` and `session`. Optional features are `apikeys`, 
 
 **Keep CPU hashing off async executor threads.** Callers run `hash_password` and `verify_password` (Argon2id with transparent bcrypt verification and rehash signals) on a blocking pool between `Auth::begin_sign_in` and `Auth::finish_sign_in`.
 
-**Commit mutations and audit events atomically.** Enable `.auditing(true)` on `Auth` to pass one `AuditEvent` alongside each persisted mutation inside the store transaction, with keyed BLAKE3 digests protecting session tokens, API keys, and one-time proofs.
+**Commit covered mutations and audit events atomically.** Enable `.auditing(true)` on `Auth` to write an `auth_audit` row inside the store transaction for covered identity/session mutations and denials (catalogue, tenant status, and group writes emit no row). Attached external `AuditHook` sinks fire **post-commit**; under `AuditHookMode::Strict`, sink failures surface as `AuthError::AuditDelivery` rather than `AuthError::Store`.
 
 ## Licence
 

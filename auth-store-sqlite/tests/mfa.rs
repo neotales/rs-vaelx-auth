@@ -3,9 +3,9 @@
 
 use neotales_dbapi::{DbType, Parameter, Pool, QueryOptions, Value};
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
-use vaelx_auth::{Auth, Policy, SignInOutcome, SignInResult, hash_password, mfa};
-use vaelx_auth_core::{AuthError, AuthStore, Id, Timestamp};
-use vaelx_auth_store_sqlite::open;
+use vaelx_auth::{Auth, FinishedSignIn, Policy, SignInOutcome, hash_password, mfa};
+use vaelx_auth_core::{AuthError, AuthModules, AuthStore, Id, Timestamp};
+use vaelx_auth_store_sqlite::{open, open_memory_with_modules};
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // One enrollment, challenge, replay, and recovery scenario.
@@ -43,7 +43,7 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
         .unwrap();
     assert_eq!(store.load_mfa(user.id).await.unwrap().enabled_at, Some(now));
     let attempt = auth.begin_sign_in(tenant, &user.email, now).await.unwrap();
-    let SignInResult::Pending(pending) = auth
+    let FinishedSignIn::PendingToken(pending) = auth
         .finish_sign_in(
             attempt,
             SignInOutcome::Verified {
@@ -57,7 +57,7 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
         panic!("expected pending login")
     };
     assert!(matches!(
-        auth.finish_mfa(pending.token().expose(), "000000", "test-key", &key, now)
+        auth.finish_mfa(pending.expose(), "000000", "test-key", &key, now)
             .await,
         Err(AuthError::Unauthorized)
     ));
@@ -67,14 +67,14 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
         .unwrap();
     assert_eq!(sessions, Value::I64(0));
     let session = auth
-        .finish_mfa(pending.token().expose(), "287082", "test-key", &key, now)
+        .finish_mfa(pending.expose(), "287082", "test-key", &key, now)
         .await
         .unwrap();
     auth.resolve_session(session.token().expose(), now)
         .await
         .unwrap();
     assert!(
-        auth.finish_mfa(pending.token().expose(), "287082", "test-key", &key, now)
+        auth.finish_mfa(pending.expose(), "287082", "test-key", &key, now)
             .await
             .is_err()
     );
@@ -83,7 +83,7 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
     assert_ne!(recovery.expose(), "");
     assert!(!format!("{recovery:?}").contains(recovery.expose()));
     let attempt = auth.begin_sign_in(tenant, &user.email, now).await.unwrap();
-    let SignInResult::Pending(pending) = auth
+    let FinishedSignIn::PendingToken(pending) = auth
         .finish_sign_in(
             attempt,
             SignInOutcome::Verified {
@@ -96,17 +96,11 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
     else {
         panic!("expected pending")
     };
-    auth.finish_mfa(
-        pending.token().expose(),
-        recovery.expose(),
-        "test-key",
-        &key,
-        now,
-    )
-    .await
-    .unwrap();
+    auth.finish_mfa(pending.expose(), recovery.expose(), "test-key", &key, now)
+        .await
+        .unwrap();
     let attempt = auth.begin_sign_in(tenant, &user.email, now).await.unwrap();
-    let SignInResult::Pending(pending) = auth
+    let FinishedSignIn::PendingToken(pending) = auth
         .finish_sign_in(
             attempt,
             SignInOutcome::Verified {
@@ -120,19 +114,13 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
         panic!("expected pending")
     };
     assert!(matches!(
-        auth.finish_mfa(
-            pending.token().expose(),
-            recovery.expose(),
-            "test-key",
-            &key,
-            now
-        )
-        .await,
+        auth.finish_mfa(pending.expose(), recovery.expose(), "test-key", &key, now)
+            .await,
         Err(AuthError::Unauthorized)
     ));
     assert!(
         auth.finish_mfa(
-            pending.token().expose(),
+            pending.expose(),
             "287082",
             "test-key",
             &key,
@@ -235,7 +223,7 @@ async fn password_change_invalidates_pending_mfa() {
         .await
         .unwrap();
     let attempt = auth.begin_sign_in(tenant, &user.email, now).await.unwrap();
-    let SignInResult::Pending(pending) = auth
+    let FinishedSignIn::PendingToken(pending) = auth
         .finish_sign_in(
             attempt,
             SignInOutcome::Verified {
@@ -260,7 +248,7 @@ async fn password_change_invalidates_pending_mfa() {
     .await
     .unwrap();
     assert!(matches!(
-        auth.finish_mfa(pending.token().expose(), "287082", "test-key", &key, now)
+        auth.finish_mfa(pending.expose(), "287082", "test-key", &key, now)
             .await,
         Err(AuthError::Unauthorized)
     ));
@@ -269,4 +257,114 @@ async fn password_change_invalidates_pending_mfa() {
         .await
         .unwrap();
     assert_eq!(count, Value::I64(0));
+}
+
+#[tokio::test]
+async fn mfa_works_without_passkeys_and_enforces_attempt_cap_and_rehash() {
+    let modules = AuthModules::core_only().with_mfa(true).with_audit(true);
+    let store = open_memory_with_modules(modules).await.unwrap();
+    assert!(!store.supports_passkeys());
+    assert_eq!(
+        store.list_passkeys(Id::now_v7()).await,
+        Err(AuthError::Unsupported)
+    );
+
+    let now = Timestamp::from_unix_timestamp(59).unwrap();
+    let tenant = Id::now_v7();
+    store
+        .create_tenant(tenant, "mfa-no-passkeys", now)
+        .await
+        .unwrap();
+    let auth = Auth::new(&store, [1; 32], Policy::default()).auditing(true);
+    let hash = hash_password(b"a sufficient password").unwrap();
+    let user = auth
+        .sign_up(tenant, "mfa-only@example.test", &hash, now)
+        .await
+        .unwrap();
+    let key = [2; 32];
+    let ciphertext =
+        mfa::encrypt_secret(&key, b"12345678901234567890", user.id.as_bytes()).unwrap();
+    store
+        .save_mfa(user.id, &ciphertext, "test-key")
+        .await
+        .unwrap();
+    auth.confirm_totp(user.id, "test-key", &key, "287082", now)
+        .await
+        .unwrap();
+
+    // Verify 5-attempt cap consumes pending challenge and refuses even the right code afterwards.
+    let attempt = auth.begin_sign_in(tenant, &user.email, now).await.unwrap();
+    let FinishedSignIn::PendingToken(pending) = auth
+        .finish_sign_in(
+            attempt,
+            SignInOutcome::Verified {
+                replacement_hash: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected pending");
+    };
+    for _ in 0..5 {
+        assert_eq!(
+            auth.finish_mfa(pending.expose(), "000000", "test-key", &key, now)
+                .await
+                .unwrap_err(),
+            AuthError::Unauthorized
+        );
+    }
+    // 6th try with valid TOTP fails because pending challenge was invalidated after 5 attempts
+    // (and account was locked after 5 failures).
+    assert_eq!(
+        auth.finish_mfa(pending.expose(), "287082", "test-key", &key, now)
+            .await
+            .unwrap_err(),
+        AuthError::Unauthorized
+    );
+
+    // After lockout window expires, rehash upgrade propagates through MFA completion and clears failures.
+    let after_lockout = now + time::Duration::minutes(30);
+    let attempt = auth
+        .begin_sign_in(tenant, &user.email, after_lockout)
+        .await
+        .unwrap();
+    let upgraded_hash = hash_password(b"a sufficient password").unwrap();
+    let FinishedSignIn::PendingToken(pending2) = auth
+        .finish_sign_in(
+            attempt,
+            SignInOutcome::Verified {
+                replacement_hash: Some(&upgraded_hash),
+            },
+            after_lockout,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected pending2");
+    };
+    let totp = mfa::totp_code(
+        b"12345678901234567890",
+        u64::try_from(after_lockout.unix_timestamp()).unwrap(),
+    );
+    auth.finish_mfa(pending2.expose(), &totp, "test-key", &key, after_lockout)
+        .await
+        .unwrap();
+    let stored_cred = store.password(user.id).await.unwrap();
+    assert_eq!(stored_cred.password_hash, upgraded_hash);
+    assert_eq!(stored_cred.failed_attempts, 0);
+    assert!(stored_cred.locked_until.is_none());
+
+    let last_login = store
+        .provider()
+        .fetch_scalar_async(
+            "SELECT last_login_at FROM auth_user WHERE id=?",
+            QueryOptions::new().bind(
+                Parameter::new(DbType::Bytes, Value::Bytes(user.id.as_bytes().to_vec())).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(last_login, Value::Text(_)));
 }

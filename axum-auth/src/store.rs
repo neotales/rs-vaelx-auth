@@ -58,10 +58,18 @@ impl AuthStore for SharedAuthStore {
         user: Id,
         tenant: Id,
         expected_hash: &str,
+        replacement_hash: Option<&str>,
         expires: Timestamp,
     ) -> Result<(), AuthError> {
         self.0
-            .create_mfa_pending(digest, user, tenant, expected_hash, expires)
+            .create_mfa_pending(
+                digest,
+                user,
+                tenant,
+                expected_hash,
+                replacement_hash,
+                expires,
+            )
             .await
     }
 
@@ -70,15 +78,34 @@ impl AuthStore for SharedAuthStore {
         digest: &[u8],
         session: &Session,
         recovery_digest: Option<&[u8]>,
+        audit: Option<AuditEvent>,
         now: Timestamp,
     ) -> Result<(), AuthError> {
         self.0
-            .complete_mfa_login(digest, session, recovery_digest, now)
+            .complete_mfa_login(digest, session, recovery_digest, audit, now)
+            .await
+    }
+
+    async fn record_mfa_failure(
+        &self,
+        digest: &[u8],
+        max_attempts: i32,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+        until: Timestamp,
+        limit: i32,
+    ) -> Result<(), AuthError> {
+        self.0
+            .record_mfa_failure(digest, max_attempts, audit, now, until, limit)
             .await
     }
 
     async fn mfa_pending_user(&self, digest: &[u8], now: Timestamp) -> Result<Id, AuthError> {
         self.0.mfa_pending_user(digest, now).await
+    }
+
+    fn supports_passkeys(&self) -> bool {
+        self.0.supports_passkeys()
     }
 
     async fn save_passkey_ceremony(
@@ -395,6 +422,19 @@ impl AuthStore for SharedAuthStore {
 
     async fn record_api_key_use(&self, key: Id, now: Timestamp) -> Result<(), AuthError> {
         self.0.record_api_key_use(key, now).await
+    }
+
+    async fn rotate_api_key(
+        &self,
+        user: Id,
+        old_key: Id,
+        new_key: &ApiKey,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<ApiKey, AuthError> {
+        self.0
+            .rotate_api_key(user, old_key, new_key, audit, now)
+            .await
     }
 
     async fn insert_audit(&self, event: &AuditEvent, now: Timestamp) -> Result<(), AuthError> {

@@ -34,6 +34,8 @@ pub enum VerifyError {
     IssuerMismatch,
     /// Token `aud` did not contain the expected audience.
     AudienceMismatch,
+    /// Token `token_use` did not match the expected token use.
+    TokenUseMismatch,
     /// JWKS JSON contained an invalid `P-384` or `Ed25519` key.
     InvalidJwk,
 }
@@ -50,6 +52,7 @@ impl fmt::Display for VerifyError {
             Self::NotYetValid => f.write_str("JWT is not yet valid"),
             Self::IssuerMismatch => f.write_str("JWT issuer does not match"),
             Self::AudienceMismatch => f.write_str("JWT audience does not match"),
+            Self::TokenUseMismatch => f.write_str("JWT token_use does not match"),
             Self::InvalidJwk => f.write_str("invalid JWK entry"),
         }
     }
@@ -120,6 +123,9 @@ pub struct VerifiedClaims {
     pub exp: i64,
     /// Issued-at Unix seconds (`iat`).
     pub iat: i64,
+    /// Optional not-before Unix seconds (`nbf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbf: Option<i64>,
     /// Optional JWT identifier (`jti`) for revocation / replay checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jti: Option<String>,
@@ -177,19 +183,37 @@ pub struct TokenVerifier {
     keys: HashMap<String, PublicSigningKey>,
     expected_issuer: Option<String>,
     expected_audience: Option<String>,
-    clock_skew_secs: i64,
+    expected_token_use: Option<String>,
+    clock_skew_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct RawJwks {
+    keys: Vec<serde_json::Value>,
 }
 
 impl TokenVerifier {
     /// Build a verifier from an RFC 7517 [`Jwks`].
+    ///
+    /// Non-signing keys (`use` present and not equal to `"sig"`) and unsupported key families
+    /// are ignored cleanly.
     ///
     /// # Errors
     /// Returns [`VerifyError::InvalidJwk`] if any `P-384` or `Ed25519` JWK entry cannot be decoded.
     pub fn from_jwks(jwks: &Jwks) -> Result<Self, VerifyError> {
         let mut keys = HashMap::with_capacity(jwks.keys.len());
         for jwk in &jwks.keys {
+            if jwk.key_use.as_deref().is_some_and(|u| u != "sig") {
+                continue;
+            }
+            if jwk.kid.trim().is_empty() {
+                return Err(VerifyError::InvalidJwk);
+            }
             let parsed = match (jwk.kty.as_str(), jwk.crv.as_str()) {
                 ("EC", "P-384") => {
+                    if jwk.alg.as_deref().is_some_and(|a| a != "ES384") {
+                        return Err(VerifyError::InvalidJwk);
+                    }
                     let x = URL_SAFE_NO_PAD
                         .decode(jwk.x.as_bytes())
                         .map_err(|_| VerifyError::InvalidJwk)?;
@@ -208,6 +232,9 @@ impl TokenVerifier {
                     PublicSigningKey::Es384(vk)
                 }
                 ("OKP", "Ed25519") => {
+                    if jwk.alg.as_deref().is_some_and(|a| a != "EdDSA") {
+                        return Err(VerifyError::InvalidJwk);
+                    }
                     let raw = URL_SAFE_NO_PAD
                         .decode(jwk.x.as_bytes())
                         .map_err(|_| VerifyError::InvalidJwk)?;
@@ -225,17 +252,42 @@ impl TokenVerifier {
             keys,
             expected_issuer: None,
             expected_audience: None,
+            expected_token_use: None,
             clock_skew_secs: 30,
         })
     }
 
     /// Parse a JWKS JSON document directly into a [`TokenVerifier`].
     ///
+    /// Classifies raw entries by `kty`/`crv` before typed deserialization so mixed sets
+    /// containing unrelated key families (such as RSA) parse cleanly per RFC 7517 §5.
+    ///
     /// # Errors
     /// Returns [`VerifyError::InvalidEncoding`] or [`VerifyError::InvalidJwk`].
     pub fn from_jwks_json(json: &str) -> Result<Self, VerifyError> {
-        let jwks: Jwks = serde_json::from_str(json).map_err(|_| VerifyError::InvalidEncoding)?;
-        Self::from_jwks(&jwks)
+        let raw: RawJwks = serde_json::from_str(json).map_err(|_| VerifyError::InvalidEncoding)?;
+        let mut keys = Vec::new();
+        for entry in raw.keys {
+            let Some(obj) = entry.as_object() else {
+                return Err(VerifyError::InvalidJwk);
+            };
+            let Some(kty) = obj.get("kty").and_then(serde_json::Value::as_str) else {
+                return Err(VerifyError::InvalidJwk);
+            };
+            let crv = obj.get("crv").and_then(serde_json::Value::as_str);
+            match (kty, crv) {
+                ("EC", Some("P-384")) | ("OKP", Some("Ed25519")) => {
+                    let jwk: Jwk =
+                        serde_json::from_value(entry).map_err(|_| VerifyError::InvalidJwk)?;
+                    keys.push(jwk);
+                }
+                ("EC" | "OKP", None) if obj.get("crv").is_none() => {
+                    return Err(VerifyError::InvalidJwk);
+                }
+                _ => {}
+            }
+        }
+        Self::from_jwks(&Jwks { keys })
     }
 
     /// Require tokens to match `issuer` exactly.
@@ -252,9 +304,16 @@ impl TokenVerifier {
         self
     }
 
-    /// Configure allowed clock skew in seconds (default: 30).
+    /// Require tokens to match `token_use` exactly (e.g., `"access"` or `"id"`).
     #[must_use]
-    pub const fn clock_skew_secs(mut self, secs: i64) -> Self {
+    pub fn require_token_use(mut self, token_use: impl Into<String>) -> Self {
+        self.expected_token_use = Some(token_use.into());
+        self
+    }
+
+    /// Configure allowed non-negative clock skew in seconds (default: 30).
+    #[must_use]
+    pub const fn clock_skew_secs(mut self, secs: u64) -> Self {
         self.clock_skew_secs = secs;
         self
     }
@@ -321,10 +380,17 @@ impl TokenVerifier {
             serde_json::from_slice(&payload_bytes).map_err(|_| VerifyError::InvalidEncoding)?;
 
         let now_ts = now.unix_timestamp();
-        if claims.exp <= now_ts - self.clock_skew_secs {
+        let skew = i64::try_from(self.clock_skew_secs).unwrap_or(i64::MAX);
+        if claims.exp <= now_ts.saturating_sub(skew) {
             return Err(VerifyError::Expired);
         }
-        if claims.iat > now_ts + self.clock_skew_secs {
+        let max_valid_start = now_ts.saturating_add(skew);
+        if claims.iat > max_valid_start {
+            return Err(VerifyError::NotYetValid);
+        }
+        if let Some(nbf) = claims.nbf
+            && nbf > max_valid_start
+        {
             return Err(VerifyError::NotYetValid);
         }
         if let Some(expected_iss) = &self.expected_issuer
@@ -336,6 +402,11 @@ impl TokenVerifier {
             && !claims.aud.contains(expected_aud)
         {
             return Err(VerifyError::AudienceMismatch);
+        }
+        if let Some(expected_use) = &self.expected_token_use
+            && claims.token_use.as_deref() != Some(expected_use.as_str())
+        {
+            return Err(VerifyError::TokenUseMismatch);
         }
 
         Ok(claims)
@@ -357,6 +428,7 @@ mod tests {
             aud: Audience::Single("vaelsgard".to_owned()),
             exp: ts + 300,
             iat: ts,
+            nbf: None,
             jti: None,
             nonce: None,
             email: Some("ada@example.test".to_owned()),
@@ -445,6 +517,138 @@ mod tests {
         assert_eq!(
             TokenVerifier::from_jwks(&Jwks { keys: vec![bad] }).unwrap_err(),
             VerifyError::InvalidJwk
+        );
+    }
+
+    #[test]
+    fn enforces_token_use_nbf_and_saturating_skew() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let jwk = Jwk {
+            kty: "OKP".to_owned(),
+            crv: "Ed25519".to_owned(),
+            alg: Some("EdDSA".to_owned()),
+            key_use: Some("sig".to_owned()),
+            kid: "kid-ed".to_owned(),
+            x: URL_SAFE_NO_PAD.encode(sk.verifying_key().as_bytes()),
+            y: None,
+        };
+        let verifier = TokenVerifier::from_jwks(&Jwks { keys: vec![jwk] })
+            .unwrap()
+            .require_issuer("https://auth.example.test")
+            .require_audience("vaelsgard")
+            .require_token_use("access");
+
+        let sign = |claims: &VerifiedClaims| {
+            let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT","kid":"kid-ed"}"#);
+            let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+            let input = format!("{hdr}.{payload}");
+            let sig = sk.sign(input.as_bytes());
+            format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+        };
+
+        // ID token cannot satisfy access token verifier
+        let id_token = sign(&sample_claims(now));
+        assert_eq!(
+            verifier.verify(&id_token, now).unwrap_err(),
+            VerifyError::TokenUseMismatch
+        );
+
+        // Future nbf beyond skew is rejected
+        let mut future_nbf = sample_claims(now);
+        future_nbf.token_use = Some("access".to_owned());
+        future_nbf.nbf = Some(now.unix_timestamp() + 120);
+        assert_eq!(
+            verifier.verify(&sign(&future_nbf), now).unwrap_err(),
+            VerifyError::NotYetValid
+        );
+
+        // nbf within skew passes, and extreme clock_skew_secs saturates without panic
+        let mut ok_claims = sample_claims(now);
+        ok_claims.token_use = Some("access".to_owned());
+        ok_claims.nbf = Some(now.unix_timestamp() + 10);
+        let ok_jwt = sign(&ok_claims);
+        assert_eq!(verifier.verify(&ok_jwt, now).unwrap().sub, "user-1");
+
+        let max_skew_verifier = verifier.clock_skew_secs(u64::MAX);
+        assert_eq!(
+            max_skew_verifier.verify(&ok_jwt, now).unwrap().sub,
+            "user-1"
+        );
+    }
+
+    #[test]
+    fn mixed_jwks_json_with_rsa_and_enc_key_use_parses_cleanly() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        let p384_sk = P384SigningKey::from_slice(&[7u8; 48]).unwrap();
+        let pt = p384_sk.verifying_key().to_sec1_point(false);
+        let p384_bytes = pt.as_bytes();
+        let ed_sk = SigningKey::from_bytes(&[9u8; 32]);
+        let enc_sk = SigningKey::from_bytes(&[5u8; 32]);
+
+        let raw_json = serde_json::json!({
+            "keys": [
+                {
+                    "kty": "RSA",
+                    "use": "sig",
+                    "kid": "rsa-1",
+                    "alg": "RS256",
+                    "n": "abc",
+                    "e": "AQAB"
+                },
+                {
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "use": "enc",
+                    "kid": "enc-only",
+                    "x": URL_SAFE_NO_PAD.encode(enc_sk.verifying_key().as_bytes())
+                },
+                {
+                    "kty": "EC",
+                    "crv": "P-384",
+                    "use": "sig",
+                    "alg": "ES384",
+                    "kid": "sig-p384",
+                    "x": URL_SAFE_NO_PAD.encode(&p384_bytes[1..49]),
+                    "y": URL_SAFE_NO_PAD.encode(&p384_bytes[49..97])
+                },
+                {
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "kid": "sig-ed",
+                    "x": URL_SAFE_NO_PAD.encode(ed_sk.verifying_key().as_bytes())
+                }
+            ]
+        })
+        .to_string();
+
+        let verifier = TokenVerifier::from_jwks_json(&raw_json).expect("mixed jwks parses");
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&sample_claims(now)).unwrap());
+
+        let hdr_ed = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT","kid":"sig-ed"}"#);
+        let in_ed = format!("{hdr_ed}.{payload}");
+        let jwt_ed = format!(
+            "{in_ed}.{}",
+            URL_SAFE_NO_PAD.encode(ed_sk.sign(in_ed.as_bytes()).to_bytes())
+        );
+        assert_eq!(verifier.verify(&jwt_ed, now).unwrap().sub, "user-1");
+
+        let hdr_p384 = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES384","typ":"JWT","kid":"sig-p384"}"#);
+        let in_p384 = format!("{hdr_p384}.{payload}");
+        let sig_p384: P384Signature = p384_sk.sign(in_p384.as_bytes());
+        let jwt_p384 = format!("{in_p384}.{}", URL_SAFE_NO_PAD.encode(sig_p384.to_bytes()));
+        assert_eq!(verifier.verify(&jwt_p384, now).unwrap().sub, "user-1");
+
+        // Enc-use key must never be imported into signature verification key map
+        let hdr_enc = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT","kid":"enc-only"}"#);
+        let in_enc = format!("{hdr_enc}.{payload}");
+        let jwt_enc = format!(
+            "{in_enc}.{}",
+            URL_SAFE_NO_PAD.encode(enc_sk.sign(in_enc.as_bytes()).to_bytes())
+        );
+        assert_eq!(
+            verifier.verify(&jwt_enc, now).unwrap_err(),
+            VerifyError::UnknownKey
         );
     }
 }

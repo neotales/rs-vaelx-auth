@@ -8,18 +8,27 @@
 //! origin; the store never contains them.
 //!
 //! No async workflow here runs Argon2 or bcrypt. A caller hashes with
-//! [`hash_password`] before [`Auth::sign_up`] and [`Auth::reset_password`], and
-//! verifies with [`verify_password`] between [`Auth::begin_sign_in`] and
-//! [`Auth::finish_sign_in`], so that work belongs on its blocking executor.
+//! `hash_password` before `Auth::sign_up` and `Auth::reset_password`, and
+//! verifies with `verify_password` (falling back to `verify_dummy_password` on
+//! unknown/locked accounts to equalize latency) between `Auth::begin_sign_in` and
+//! `Auth::finish_sign_in`, so that work belongs on its blocking executor.
 //!
 //! Membership, role, group, and invitation workflows store only names the application
 //! supplied; a tenant is created with `owner`, `admin`, and `member`, and the crate
 //! seeds no permission. Audit is off by default and
 //! enabled per [`Auth`] with [`Auth::auditing`]. An enabled audit writes one
-//! `auth_audit` row per successful or denied identity mutation. A mutation hands its
-//! row to the store call that writes it, so the two commit in one transaction and a
-//! failed insert leaves neither. A refusal that writes no mutation writes the row on
-//! its own.
+//! `auth_audit` row per covered identity/session mutation or denial (`user.created`,
+//! `session.issued`, `session.denied`, `session.revoked`, `session.extended`,
+//! `proof.issued`, `email.verified`, `password.reset`, `password.changed`,
+//! `email.changed`, `user.deleted`, `membership.created`, `membership.updated`,
+//! `invitation.issued`, `invitation.accepted`, `api_key.revoked`, and
+//! `passkey.registered`). Catalogue, tenant status, and group mutations write no row.
+//! A covered mutation hands its SQL row to the store call that writes it, so the two
+//! commit in one transaction and a failed SQL insert leaves neither. A denial that
+//! writes no mutation writes the row on its own. Any attached external [`AuditHook`]
+//! executes **post-commit** after the store call succeeds; under
+//! [`AuditHookMode::Strict`], external delivery failures return
+//! [`AuthError::AuditDelivery`] rather than [`AuthError::Store`].
 //!
 //! A row carries the tenant and the actor the workflow knows: a user acting on their
 //! own account is the actor, and a refusal after the store was consulted has an
@@ -57,20 +66,27 @@ use zeroize::Zeroizing;
 #[cfg(feature = "session")]
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Instant,
 };
 
 #[cfg(feature = "session")]
 static SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "session")]
+static ACTIVE_INVALIDATIONS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "session")]
+const MAX_SESSION_CACHE_ENTRIES: usize = 16_384;
+#[cfg(feature = "session")]
+const SESSION_CACHE_PRUNE_INTERVAL: usize = 64;
 
-// Invalidating both on entry and drop also covers cancellation of an in-flight
-// mutation. A concurrent old read can only populate an already-stale generation.
+// Invalidating both on entry and drop also covers cancellation and prevents an
+// in-flight stale miss read from populating the cache during a concurrent mutation.
 #[cfg(feature = "session")]
 struct InvalidateSessions;
 #[cfg(feature = "session")]
 impl InvalidateSessions {
     fn new() -> Self {
+        ACTIVE_INVALIDATIONS.fetch_add(1, Ordering::SeqCst);
         SESSION_GENERATION.fetch_add(1, Ordering::SeqCst);
         Self
     }
@@ -79,7 +95,15 @@ impl InvalidateSessions {
 impl Drop for InvalidateSessions {
     fn drop(&mut self) {
         SESSION_GENERATION.fetch_add(1, Ordering::SeqCst);
+        ACTIVE_INVALIDATIONS.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+#[cfg(feature = "session")]
+#[derive(Debug, Default)]
+struct SessionCacheState {
+    map: HashMap<Vec<u8>, (Session, Instant, u64)>,
+    ops_since_prune: usize,
 }
 
 /// Per-router session cache. Another process may serve a revoked session for up to
@@ -89,17 +113,17 @@ impl Drop for InvalidateSessions {
 #[derive(Debug)]
 pub struct SessionCache {
     duration: std::time::Duration,
-    entries: tokio::sync::Mutex<HashMap<Vec<u8>, (Session, Instant, u64)>>,
+    entries: tokio::sync::Mutex<SessionCacheState>,
 }
 
 #[cfg(feature = "session")]
 impl SessionCache {
-    /// Create a cache with the supplied lifetime. Zero disables caching.
+    /// Create a cache with the supplied lifetime. Zero disables caching and bypasses locking.
     #[must_use]
     pub fn new(duration: std::time::Duration) -> Self {
         Self {
             duration,
-            entries: tokio::sync::Mutex::new(HashMap::new()),
+            entries: tokio::sync::Mutex::new(SessionCacheState::default()),
         }
     }
 }
@@ -116,18 +140,17 @@ impl Default for SessionCache {
 // and tenant status have no action in this set and write no event.
 #[cfg(feature = "password")]
 const ACTION_USER_CREATED: &str = "auth.user.created";
-#[cfg(any(
-    all(feature = "password", feature = "session"),
-    feature = "email-signin",
-    feature = "social",
-    feature = "passkey"
-))]
+#[cfg(all(feature = "mfa", feature = "session"))]
+const MAX_MFA_ATTEMPTS: i32 = 5;
+
+#[cfg(feature = "session")]
 const ACTION_SESSION_ISSUED: &str = "auth.session.issued";
 #[cfg(any(
     all(feature = "password", feature = "session"),
     feature = "email-signin",
     feature = "social",
-    feature = "passkey"
+    feature = "passkey",
+    all(feature = "mfa", feature = "session")
 ))]
 const ACTION_SESSION_DENIED: &str = "auth.session.denied";
 #[cfg(feature = "passkey")]
@@ -184,74 +207,17 @@ pub struct IssuedSession {
     digest_hex: String,
 }
 
-/// Password-verified login awaiting a second factor. Its bearer is returned once;
-/// only its keyed digest is stored.
-#[cfg(feature = "mfa")]
-pub struct PendingSignIn(Secret);
-
-#[cfg(feature = "mfa")]
-impl PendingSignIn {
-    /// Expose the one-time challenge token for delivery to the client.
-    #[must_use]
-    pub fn token(&self) -> &Secret {
-        &self.0
-    }
-}
-
-/// Password sign-in either issued a session or is awaiting MFA.
-#[cfg(feature = "mfa")]
-#[derive(Debug)]
-pub enum SignInResult {
-    /// Fully authenticated session.
-    Session(IssuedSession),
-    /// Second-factor challenge required.
-    Pending(PendingSignIn),
-}
-#[cfg(feature = "mfa")]
-type SignInCompletion = SignInResult;
-#[cfg(not(feature = "mfa"))]
-type SignInCompletion = IssuedSession;
-
-#[cfg(feature = "mfa")]
-impl std::fmt::Debug for PendingSignIn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PendingSignIn([REDACTED])")
-    }
-}
-
-/// Feature-unification-safe view of a [`Auth::finish_sign_in`] return value.
+/// Unified return type of `Auth::finish_sign_in` and `Call::finish_sign_in`.
 ///
-/// Always available regardless of whether `mfa` is enabled directly or unified on
-/// by another crate in a Cargo workspace.
+/// Always returned consistently regardless of whether `mfa` is enabled directly or
+/// unified on by another crate in a Cargo workspace.
 #[derive(Debug)]
 pub enum FinishedSignIn {
     /// Fully authenticated session.
     Session(IssuedSession),
-    /// Second-factor challenge required (produced only when the `mfa` feature is active).
+    /// Second-factor challenge required (produced when `mfa` is enabled on both the
+    /// crate and the authenticating account).
     PendingToken(Secret),
-}
-
-/// Normalizes the return value of [`Auth::finish_sign_in`] into [`FinishedSignIn`]
-/// regardless of whether the `mfa` feature is unified on in the dependency graph.
-pub trait IntoFinishedSignIn {
-    /// Converts this sign-in completion into a feature-independent [`FinishedSignIn`].
-    fn into_finished_sign_in(self) -> FinishedSignIn;
-}
-
-impl IntoFinishedSignIn for IssuedSession {
-    fn into_finished_sign_in(self) -> FinishedSignIn {
-        FinishedSignIn::Session(self)
-    }
-}
-
-#[cfg(feature = "mfa")]
-impl IntoFinishedSignIn for SignInResult {
-    fn into_finished_sign_in(self) -> FinishedSignIn {
-        match self {
-            Self::Session(session) => FinishedSignIn::Session(session),
-            Self::Pending(pending) => FinishedSignIn::PendingToken(pending.0),
-        }
-    }
 }
 
 impl IssuedSession {
@@ -279,7 +245,7 @@ impl IssuedSession {
 #[cfg(feature = "session")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionInfo {
-    /// `UUIDv7` identifier to hand to [`Auth::revoke_session`].
+    /// `UUIDv7` identifier to hand to `Auth::revoke_session`.
     pub id: Id,
     /// Exclusive expiry instant.
     pub expires_at: Timestamp,
@@ -289,11 +255,11 @@ pub struct SessionInfo {
 
 /// A sign-in's loaded account and credential, waiting for the caller's password check.
 ///
-/// [`Auth::begin_sign_in`] returns this instead of verifying, so the Argon2 work can
+/// `Auth::begin_sign_in` returns this instead of verifying, so the Argon2 work can
 /// happen off the async worker. The caller reads [`Self::password_hash`], verifies
-/// with [`verify_password`], rehashes with [`hash_password`] when
+/// with `verify_password`, rehashes with `hash_password` when
 /// [`Self::needs_rehash`] says the stored hash is legacy bcrypt, and hands the result
-/// to [`Auth::finish_sign_in`]. The value holds no token and no store handle.
+/// to `Auth::finish_sign_in`. The value holds no token and no store handle.
 #[cfg(all(feature = "password", feature = "session"))]
 #[derive(Debug)]
 pub struct SignInAttempt {
@@ -324,7 +290,7 @@ impl SignInAttempt {
     }
 }
 
-/// What the caller's password check found, handed to [`Auth::finish_sign_in`].
+/// What the caller's password check found, handed to `Auth::finish_sign_in`.
 ///
 /// One value carries one outcome, so a failed check cannot arrive with a replacement
 /// hash and a verified one cannot leave the failure path open.
@@ -438,6 +404,21 @@ pub fn verify_password(password: &[u8], encoded_hash: &str) -> Result<bool, Auth
     Ok(Argon2::default().verify_password(password, &hash).is_ok())
 }
 
+#[cfg(feature = "password")]
+const DUMMY_PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$dmFlbHgtZHVtbXktc2FsdA$WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo";
+
+/// Execute constant-cost dummy Argon2id verification against an unused placeholder hash so
+/// unknown or locked account rejections do not expose an early-return timing side-channel.
+///
+/// Always returns `false`. Callers run this on their blocking executor whenever
+/// `Auth::begin_sign_in` returns [`AuthError::Unauthorized`].
+#[cfg(feature = "password")]
+#[must_use]
+pub fn verify_dummy_password(password: &[u8]) -> bool {
+    let _ = verify_password(password, DUMMY_PASSWORD_HASH);
+    false
+}
+
 /// Session, lockout, and proof policy.
 ///
 /// Every value has a default, and every value is a public field, so an application
@@ -446,7 +427,7 @@ pub fn verify_password(password: &[u8], encoded_hash: &str) -> Result<bool, Auth
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
     /// Lifetime (and sliding idle window when [`Self::session_sliding`] is `true`)
-    /// of a session issued by [`Auth::finish_sign_in`], starting at the supplied instant.
+    /// of a session issued by `Auth::finish_sign_in`, starting at the supplied instant.
     pub session_ttl: Duration,
     /// When `true` (default), active sessions extend automatically once half of
     /// [`Self::session_ttl`] has elapsed. When `false`, sessions use a fixed timeout.
@@ -700,6 +681,22 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         self
     }
 
+    /// Whether the underlying store implements runtime passkey persistence (`SqliteStore` when
+    /// enabled; PostgreSQL, MySQL, and MSSQL return `false`).
+    #[must_use]
+    pub fn supports_passkeys(&self) -> bool {
+        self.store.supports_passkeys()
+    }
+
+    #[cfg(feature = "session")]
+    async fn clear_cache(&self) {
+        if let Some(cache) = &self.cache
+            && !cache.duration.is_zero()
+        {
+            cache.entries.lock().await.map.clear();
+        }
+    }
+
     /// Start a per-call carrier for request metadata.
     ///
     /// [`Auth`] stays shared and free of request state, so this returns a clone that
@@ -800,6 +797,11 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         PreparedAudit { row, hook }
     }
 
+    /// Dispatch an external [`AuditHook`] event post-commit after the store transaction succeeded.
+    ///
+    /// Under [`AuditHookMode::Strict`], delivery errors are normalized to
+    /// [`AuthError::AuditDelivery`] so callers can distinguish post-commit sink failure from
+    /// [`AuthError::Store`] write uncertainty.
     pub(crate) async fn dispatch_hook(
         &self,
         hook_event: Option<Box<AuditHookEvent>>,
@@ -809,9 +811,9 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         };
         match hook.on_audit(&event).await {
             Ok(()) => Ok(()),
-            Err(err) => match self.audit_hook_mode {
+            Err(_) => match self.audit_hook_mode {
                 AuditHookMode::BestEffort => Ok(()),
-                AuditHookMode::Strict => Err(err),
+                AuditHookMode::Strict => Err(AuthError::AuditDelivery),
             },
         }
     }
@@ -933,7 +935,8 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     /// outside the async workflow, and then call [`Auth::finish_sign_in`].
     ///
     /// # Errors
-    /// Returns `Unauthorized` for unknown, inactive, or locked accounts, or `Store`
+    /// Returns `Invalid` for malformed emails (including control characters or invalid `@`
+    /// structure), `Unauthorized` for unknown, inactive, or locked accounts, or `Store`
     /// on I/O failure.
     #[cfg(all(feature = "password", feature = "session"))]
     ///
@@ -955,9 +958,10 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         email: &str,
         now: Timestamp,
     ) -> Result<SignInAttempt, AuthError> {
+        let email = normalized_email(email)?;
         let user = match self
             .store
-            .find_user(tenant, &email.trim().to_lowercase())
+            .find_user(tenant, &email)
             .await
             .map_err(hide_missing)
         {
@@ -967,7 +971,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                     meta.as_ref(),
                     Some(tenant),
                     None,
-                    Some(email),
+                    Some(&email),
                     ACTION_SESSION_DENIED,
                     "denied",
                     now,
@@ -1053,7 +1057,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         attempt: SignInAttempt,
         outcome: SignInOutcome<'_>,
         now: Timestamp,
-    ) -> Result<SignInCompletion, AuthError> {
+    ) -> Result<FinishedSignIn, AuthError> {
         self.finish_sign_in_with(None, attempt, outcome, now).await
     }
 
@@ -1064,7 +1068,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         attempt: SignInAttempt,
         outcome: SignInOutcome<'_>,
         now: Timestamp,
-    ) -> Result<SignInCompletion, AuthError> {
+    ) -> Result<FinishedSignIn, AuthError> {
         let SignInAttempt {
             tenant,
             user,
@@ -1106,10 +1110,11 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                         user.id,
                         tenant,
                         &credential.password_hash,
+                        replacement_hash,
                         now + Duration::minutes(5),
                     )
                     .await?;
-                return Ok(SignInResult::Pending(PendingSignIn(token)));
+                return Ok(FinishedSignIn::PendingToken(token));
             }
             Ok(_) | Err(AuthError::NotFound) => {}
             Err(error) => return Err(error),
@@ -1142,18 +1147,55 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             )
             .await?;
         self.dispatch_hook(prepared.hook).await?;
-        let issued = IssuedSession { token, digest_hex };
-        #[cfg(feature = "mfa")]
+        Ok(FinishedSignIn::Session(IssuedSession { token, digest_hex }))
+    }
+
+    #[cfg(all(feature = "mfa", feature = "session"))]
+    async fn record_mfa_denial(
+        &self,
+        meta: Option<&Meta<'_>>,
+        digest: &[u8],
+        tenant: Id,
+        user: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let prepared = self.prepare_audit(
+            meta,
+            Some(tenant),
+            Some(user),
+            None,
+            ACTION_SESSION_DENIED,
+            "denied",
+            now,
+        );
+        match self
+            .store
+            .record_mfa_failure(
+                digest,
+                MAX_MFA_ATTEMPTS,
+                prepared.row,
+                now,
+                now + self.policy.lockout,
+                self.policy.failure_limit,
+            )
+            .await
         {
-            Ok(SignInResult::Session(issued))
-        }
-        #[cfg(not(feature = "mfa"))]
-        {
-            Ok(issued)
+            Ok(()) => {
+                self.dispatch_hook(prepared.hook).await?;
+                Ok(())
+            }
+            Err(AuthError::Unauthorized) => Ok(()),
+            Err(other) => Err(other),
         }
     }
 
     /// Complete a pending login using a TOTP or one-use recovery code.
+    ///
+    /// Invalid TOTP or recovery codes record a failed attempt against both the pending
+    /// challenge (invalidating it after 5 failures) and the account's lockout counter,
+    /// and emit an `auth.session.denied` audit event. Successful completion applies any
+    /// staged legacy bcrypt replacement hash, resets failure lockouts, updates
+    /// `last_login_at`, and emits `auth.session.issued`.
     ///
     /// # Errors
     /// Returns `Unauthorized` for an invalid, expired, or already-consumed pending token
@@ -1169,30 +1211,42 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         key: &[u8; 32],
         now: Timestamp,
     ) -> Result<IssuedSession, AuthError> {
+        self.finish_mfa_with(None, pending_token, code, key_id, key, now)
+            .await
+    }
+
+    #[cfg(all(feature = "mfa", feature = "session"))]
+    async fn finish_mfa_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        pending_token: &str,
+        code: &str,
+        key_id: &str,
+        key: &[u8; 32],
+        now: Timestamp,
+    ) -> Result<IssuedSession, AuthError> {
         let digest = versioned(keyed(&self.key, "mfa-pending", pending_token));
-        // The challenge identifies user; consume path is bound to the factor's owner by
-        // looking up candidates through the challenge store in complete_mfa_login.
-        let session_token = random_secret()?;
-        let (keyed_session, digest_hex) = self.session_digest(session_token.expose());
-        // Use recovery digest namespace as a second credential option. TOTP auth uses
-        // the caller's key identifier and a user id carried by challenge completion.
         let user = self.store.mfa_pending_user(&digest, now).await?;
         let factor = self.store.load_mfa(user).await?;
         if factor.enabled_at.is_none() || factor.key_id != key_id {
             return Err(AuthError::Unauthorized);
         }
         let secret = mfa::decrypt_secret(key, &factor.secret_crypt, user.as_bytes())?;
+        let tenant = self.store.user_tenant(user).await?;
         let recovery = if code.len() == 6 {
             if now.unix_timestamp() < 0
                 || !mfa::verify_totp(&secret, code, now.unix_timestamp().cast_unsigned())
             {
+                self.record_mfa_denial(meta.as_ref(), &digest, tenant, user, now)
+                    .await?;
                 return Err(AuthError::Unauthorized);
             }
             None
         } else {
             Some(versioned(keyed(&self.key, "mfa-recovery", code)))
         };
-        let tenant = self.store.user_tenant(user).await?;
+        let session_token = random_secret()?;
+        let (keyed_session, digest_hex) = self.session_digest(session_token.expose());
         let session = Session {
             id: Id::now_v7(),
             user_id: user,
@@ -1200,13 +1254,34 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             token_digest: versioned(keyed_session),
             expires_at: now + self.policy.session_ttl,
         };
-        self.store
-            .complete_mfa_login(&digest, &session, recovery.as_deref(), now)
-            .await?;
-        Ok(IssuedSession {
-            token: session_token,
-            digest_hex,
-        })
+        let prepared = self.prepare_audit(
+            meta.as_ref(),
+            Some(tenant),
+            Some(user),
+            None,
+            ACTION_SESSION_ISSUED,
+            "ok",
+            now,
+        );
+        match self
+            .store
+            .complete_mfa_login(&digest, &session, recovery.as_deref(), prepared.row, now)
+            .await
+        {
+            Ok(()) => {
+                self.dispatch_hook(prepared.hook).await?;
+                Ok(IssuedSession {
+                    token: session_token,
+                    digest_hex,
+                })
+            }
+            Err(AuthError::Unauthorized) if recovery.is_some() => {
+                self.record_mfa_denial(meta.as_ref(), &digest, tenant, user, now)
+                    .await?;
+                Err(AuthError::Unauthorized)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Resolve an active, unexpired session. The bearer value is never sent to storage.
@@ -1279,15 +1354,16 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<(Session, bool), AuthError> {
         let digest = self.digest("session", token);
-        let mut entries = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
         let generation = SESSION_GENERATION.load(Ordering::SeqCst);
-        if let Some(entries) = entries.as_mut() {
-            if let Some((session, until, cached_generation)) = entries.get(&digest)
+        let active_invalidations = ACTIVE_INVALIDATIONS.load(Ordering::SeqCst);
+        if let Some(cache) = &self.cache
+            && !cache.duration.is_zero()
+        {
+            let instant = Instant::now();
+            let mut state = cache.entries.lock().await;
+            if let Some((session, until, cached_generation)) = state.map.get(&digest)
                 && *cached_generation == generation
-                && *until > Instant::now()
+                && *until > instant
                 && session.expires_at > now
                 && session_hard_deadline(session.id, self.policy.session_max_lifetime)
                     .is_none_or(|deadline| now < deadline)
@@ -1296,7 +1372,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             {
                 return Ok((session.clone(), false));
             }
-            entries.remove(&digest);
+            state.map.remove(&digest);
         }
         let mut session = self
             .store
@@ -1333,15 +1409,36 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                 extended = true;
             }
         }
-        if let (Some(cache), Some(entries)) = (&self.cache, entries.as_mut())
+        if let Some(cache) = &self.cache
             && !cache.duration.is_zero()
+            && active_invalidations == 0
+            && ACTIVE_INVALIDATIONS.load(Ordering::SeqCst) == 0
+            && SESSION_GENERATION.load(Ordering::SeqCst) == generation
         {
             let instant = Instant::now();
-            entries.retain(|_, (_, until, cached_generation)| {
-                *until > instant && *cached_generation == generation
-            });
             if let Some(until) = instant.checked_add(cache.duration) {
-                entries.insert(digest, (session.clone(), until, generation));
+                let mut state = cache.entries.lock().await;
+                if SESSION_GENERATION.load(Ordering::SeqCst) == generation
+                    && ACTIVE_INVALIDATIONS.load(Ordering::SeqCst) == 0
+                {
+                    state.ops_since_prune = state.ops_since_prune.saturating_add(1);
+                    if state.ops_since_prune >= SESSION_CACHE_PRUNE_INTERVAL
+                        || state.map.len() >= MAX_SESSION_CACHE_ENTRIES
+                    {
+                        state.ops_since_prune = 0;
+                        state.map.retain(|_, (_, exp, cached_gen)| {
+                            *exp > instant && *cached_gen == generation
+                        });
+                    }
+                    if state.map.len() >= MAX_SESSION_CACHE_ENTRIES
+                        && let Some(evict) = state.map.keys().next().cloned()
+                    {
+                        state.map.remove(&evict);
+                    }
+                    state
+                        .map
+                        .insert(digest, (session.clone(), until, generation));
+                }
             }
         }
         Ok((session, extended))
@@ -1369,13 +1466,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<(), AuthError> {
         let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
+        self.clear_cache().await;
         let digest = self.digest("session", token);
         let session = if self.audit || self.audit_hook.is_some() {
             self.store.find_session(&digest, now).await.ok()
@@ -1464,13 +1555,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<(), AuthError> {
         let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
+        self.clear_cache().await;
         let prepared = self.prepare_audit(
             meta.as_ref(),
             Some(current.tenant_id),
@@ -1515,13 +1600,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<(), AuthError> {
         let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
+        self.clear_cache().await;
         let prepared = self.prepare_audit(
             meta.as_ref(),
             Some(current.tenant_id),
@@ -1565,13 +1644,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<(), AuthError> {
         let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
+        self.clear_cache().await;
         let prepared = self.prepare_audit(
             meta.as_ref(),
             Some(current.tenant_id),
@@ -1591,7 +1664,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     ///
     /// An application reads the hash here, verifies the password the caller typed with
     /// [`verify_password`] on its blocking executor, and hands the observed hash to
-    /// [`Auth::change_password`] together with the new Argon2id hash. This workflow never
+    /// `Auth::change_password` together with the new Argon2id hash. This workflow never
     /// runs Argon2 and never returns the hash to a client.
     ///
     /// # Errors
@@ -1642,13 +1715,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<(), AuthError> {
         let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
+        self.clear_cache().await;
         let prepared = self.prepare_audit(
             meta.as_ref(),
             Some(current.tenant_id),
@@ -1750,13 +1817,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<(), AuthError> {
         let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
+        self.clear_cache().await;
         let prepared = self.prepare_audit(
             meta.as_ref(),
             Some(current.tenant_id),
@@ -1866,14 +1927,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         #[cfg(feature = "session")]
         let _invalidate = InvalidateSessions::new();
         #[cfg(feature = "session")]
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        #[cfg(feature = "session")]
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
+        self.clear_cache().await;
         let token_digest = versioned(self.proof_digest(Purpose::ResetPassword, token).0);
         let prepared = self.prepare_audit(
             meta.as_ref(),
@@ -2128,7 +2182,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     ///
     /// The provider exchanged the authorization code out of band; this workflow takes
     /// the provider's stable subject and email. With `password` compiled out it still
-    /// issues the same session [`Auth::finish_sign_in`] does, because it borrows the
+    /// issues the same session `Auth::finish_sign_in` does, because it borrows the
     /// same [`Policy::session_ttl`] and the same digest key.
     ///
     /// A state that is unknown, expired, already spent, bound to another tenant, or
@@ -2269,6 +2323,10 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     pub async fn suspend_tenant(&self, tenant: Id, now: Timestamp) -> Result<(), AuthError> {
+        #[cfg(feature = "session")]
+        let _invalidate = InvalidateSessions::new();
+        #[cfg(feature = "session")]
+        self.clear_cache().await;
         self.store.suspend_tenant(tenant, now).await
     }
 
@@ -2356,6 +2414,10 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         status: MembershipStatus,
         now: Timestamp,
     ) -> Result<Membership, AuthError> {
+        #[cfg(feature = "session")]
+        let _invalidate = InvalidateSessions::new();
+        #[cfg(feature = "session")]
+        self.clear_cache().await;
         let prepared = self.prepare_audit(
             meta.as_ref(),
             None,
@@ -2803,7 +2865,17 @@ fn hide_missing(error: AuthError) -> AuthError {
 /// Trimmed lowercase account email, or `Invalid` when it cannot be one.
 fn normalized_email(email: &str) -> Result<String, AuthError> {
     let email = email.trim().to_lowercase();
-    if email.len() > 254 || !email.contains('@') || email.chars().any(char::is_whitespace) {
+    if email.len() > 254
+        || email
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(AuthError::Invalid);
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return Err(AuthError::Invalid);
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
         return Err(AuthError::Invalid);
     }
     Ok(email)
@@ -3075,9 +3147,29 @@ impl<S: AuthStore> Call<'_, S> {
         attempt: SignInAttempt,
         outcome: SignInOutcome<'_>,
         now: Timestamp,
-    ) -> Result<SignInCompletion, AuthError> {
+    ) -> Result<FinishedSignIn, AuthError> {
         self.auth
             .finish_sign_in_with(Some(self.meta()), attempt, outcome, now)
+            .await
+    }
+
+    /// [`Auth::finish_mfa`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::finish_mfa`].
+    #[cfg(all(feature = "mfa", feature = "session"))]
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn finish_mfa(
+        &self,
+        pending_token: &str,
+        code: &str,
+        key_id: &str,
+        key: &[u8; 32],
+        now: Timestamp,
+    ) -> Result<IssuedSession, AuthError> {
+        self.auth
+            .finish_mfa_with(Some(self.meta()), pending_token, code, key_id, key, now)
             .await
     }
 
@@ -3381,6 +3473,34 @@ impl<S: AuthStore> Call<'_, S> {
     }
 }
 
+#[cfg(feature = "apikeys")]
+fn validate_api_key_scopes(
+    scopes: &[String],
+    allowed: Option<&[String]>,
+) -> Result<Vec<String>, AuthError> {
+    let mut normalized = Vec::with_capacity(scopes.len());
+    for raw in scopes {
+        if raw.is_empty()
+            || raw.len() > 128
+            || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(AuthError::Invalid);
+        }
+        if raw.contains('*') && !allowed.is_some_and(|list| list.iter().any(|entry| entry == raw)) {
+            return Err(AuthError::Invalid);
+        }
+        if let Some(list) = allowed
+            && !list.iter().any(|entry| entry == raw)
+        {
+            return Err(AuthError::Invalid);
+        }
+        if !normalized.iter().any(|existing| existing == raw) {
+            normalized.push(raw.clone());
+        }
+    }
+    Ok(normalized)
+}
+
 /// API-key issuer, authenticator, and revoker.
 ///
 /// Issuing and lookup need neither `password` nor `session`. Revoking identifies its
@@ -3389,6 +3509,7 @@ impl<S: AuthStore> Call<'_, S> {
 pub struct ApiKeys<'a, S> {
     auth: Auth<'a, S>,
     prefix: vaelx_auth_core::ApiKeyPrefix,
+    allowed_scopes: Option<Vec<String>>,
 }
 
 #[cfg(feature = "apikeys")]
@@ -3417,7 +3538,17 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
         Ok(Self {
             auth: Auth::new(store, digest_key, Policy::default()),
             prefix: vaelx_auth_core::ApiKeyPrefix::new(prefix)?,
+            allowed_scopes: None,
         })
+    }
+
+    /// Restrict minted and rotated API key scopes to an explicit allowlist.
+    ///
+    /// By default (even without an allowlist), wildcard scopes such as `"*"` are rejected.
+    #[must_use]
+    pub fn allowed_scopes(mut self, scopes: Vec<String>) -> Self {
+        self.allowed_scopes = Some(scopes);
+        self
     }
 
     /// Turn audit on or off for this issuer. Off is the default, including for a value
@@ -3480,6 +3611,7 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
         if expires_at <= now {
             return Err(AuthError::Invalid);
         }
+        let scopes = validate_api_key_scopes(&scopes, self.allowed_scopes.as_deref())?;
         let id = Id::now_v7();
         let secret = random_secret()?;
         let token = Secret(Zeroizing::new(format!(
@@ -3513,12 +3645,17 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
             .await
     }
 
-    /// Revoke `old_key` (if owned by `session.user_id`) and issue a replacement key with `scopes`.
+    /// Atomically revoke `old_key` (if owned by `session.user_id`) and issue a replacement key
+    /// in a single store transaction, intersecting `scopes` with the previous key's scopes.
+    ///
+    /// Wildcards (`"*"`) and non-overlapping scope escalation requests are rejected with
+    /// [`AuthError::Invalid`] without revoking the old key.
     ///
     /// # Errors
     /// Returns [`AuthError::Unauthorized`] if `session.user_id != user.id`, [`AuthError::NotFound`]
-    /// if `old_key` is missing/revoked/expired, [`AuthError::Invalid`] if `expires_at <= now`, or
-    /// [`AuthError::Store`].
+    /// if `old_key` is missing/revoked/expired, [`AuthError::Invalid`] if `expires_at <= now` or
+    /// `scopes` violates policy/attenuation, [`AuthError::AuditDelivery`] on strict hook failure
+    /// post-commit, or [`AuthError::Store`].
     #[cfg(feature = "session")]
     pub async fn rotate(
         &self,
@@ -3535,8 +3672,41 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
         if expires_at <= now {
             return Err(AuthError::Invalid);
         }
-        self.revoke(session, old_key, now).await?;
-        self.issue_record(user, scopes, expires_at, now).await
+        let scopes = validate_api_key_scopes(&scopes, self.allowed_scopes.as_deref())?;
+        let id = Id::now_v7();
+        let secret = random_secret()?;
+        let token = Secret(Zeroizing::new(format!(
+            "{}_{}_{}",
+            self.prefix.as_str(),
+            &id.simple().to_string()[..12],
+            secret.expose()
+        )));
+        let candidate = ApiKey {
+            id,
+            tenant_id: user.tenant_id,
+            user_id: user.id,
+            prefix: self.prefix.as_str().to_owned(),
+            secret_digest: self.auth.digest("api_key", token.expose()),
+            scopes,
+            expires_at,
+            last_used_at: None,
+        };
+        let prepared = self.auth.prepare_audit(
+            None,
+            Some(session.tenant_id),
+            Some(session.user_id),
+            None,
+            ACTION_API_KEY_REVOKED,
+            "ok",
+            now,
+        );
+        let persisted = self
+            .auth
+            .store
+            .rotate_api_key(session.user_id, old_key, &candidate, prepared.row, now)
+            .await?;
+        self.auth.dispatch_hook(prepared.hook).await?;
+        Ok((persisted, token))
     }
 
     /// Authenticate against the prefix persisted at issuance, not the current setting.
@@ -3861,6 +4031,7 @@ mod audit_hook_tests {
     #[derive(Default)]
     struct MinimalHookStore {
         audits: Mutex<Vec<AuditEvent>>,
+        users: Mutex<Vec<User>>,
     }
 
     #[async_trait::async_trait]
@@ -3875,11 +4046,12 @@ mod audit_hook_tests {
         }
         async fn create_user(
             &self,
-            _user: &User,
+            user: &User,
             _hash: &str,
             audit: Option<AuditEvent>,
             _now: Timestamp,
         ) -> Result<(), AuthError> {
+            self.users.lock().unwrap().push(user.clone());
             if let Some(a) = audit {
                 self.audits.lock().unwrap().push(a);
             }
@@ -4075,7 +4247,367 @@ mod audit_hook_tests {
                 .sign_up(tenant, "strict@acme.com", "$argon2id$stub", now)
                 .await
                 .unwrap_err(),
-            AuthError::Store
+            AuthError::AuditDelivery
+        );
+        assert!(
+            store
+                .users
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|u| u.email == "strict@acme.com"),
+            "Strict AuditDelivery error indicates post-commit hook failure, not rollback"
+        );
+    }
+
+    #[test]
+    fn dummy_hash_uses_default_argon2id_and_never_matches() {
+        let parsed = argon2::PasswordHash::new(super::DUMMY_PASSWORD_HASH).expect("valid phc");
+        assert_eq!(parsed.algorithm.as_str(), "argon2id");
+        let default = argon2::Params::default();
+        assert!(super::DUMMY_PASSWORD_HASH.starts_with(&format!(
+            "$argon2id$v=19$m={},t={},p={}$",
+            default.m_cost(),
+            default.t_cost(),
+            default.p_cost()
+        )));
+        assert!(!super::verify_dummy_password(b"any-candidate-password"));
+    }
+
+    #[test]
+    fn normalized_email_rejects_control_chars_and_malformed_at() {
+        for bad in [
+            "",
+            "@",
+            "@example.com",
+            "user@",
+            "a@@b.com",
+            "bad\0@example.com",
+            "bad\r\n@example.com",
+            "bad space@example.com",
+        ] {
+            assert_eq!(
+                super::normalized_email(bad),
+                Err(AuthError::Invalid),
+                "should reject `{bad:?}`"
+            );
+        }
+        assert_eq!(
+            super::normalized_email("  Alice@Example.TEST ").as_deref(),
+            Ok("alice@example.test")
+        );
+    }
+}
+
+#[cfg(all(test, feature = "session"))]
+mod session_cache_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use time::Duration;
+    use tokio::sync::Notify;
+    use vaelx_auth_core::{
+        ApiKey, AuditEvent, AuthError, AuthStore, Id, Membership, MembershipStatus, OneTime,
+        PasswordCredential, Purpose, Session, Timestamp, User,
+    };
+
+    use super::{Auth, Policy, SessionCache};
+
+    struct SlowMissStore {
+        tenant: Id,
+        user: Id,
+        calls: AtomicUsize,
+        block_miss_once: AtomicBool,
+        slow_token_digest: Vec<u8>,
+        miss_entered: Notify,
+        release_miss: Notify,
+        suspended: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl AuthStore for SlowMissStore {
+        async fn create_tenant(
+            &self,
+            _id: Id,
+            _name: &str,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn create_user(
+            &self,
+            _user: &User,
+            _hash: &str,
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn find_user(&self, _tenant: Id, _email: &str) -> Result<User, AuthError> {
+            Err(AuthError::NotFound)
+        }
+        async fn password(&self, _user: Id) -> Result<PasswordCredential, AuthError> {
+            Err(AuthError::NotFound)
+        }
+        async fn record_failure(
+            &self,
+            _user: Id,
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+            _until: Timestamp,
+            _limit: i32,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn complete_login(
+            &self,
+            _session: &Session,
+            _expected_hash: &str,
+            _replacement: Option<&str>,
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn find_session(&self, digest: &[u8], now: Timestamp) -> Result<Session, AuthError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if digest == self.slow_token_digest.as_slice()
+                && self.block_miss_once.swap(false, Ordering::SeqCst)
+            {
+                self.miss_entered.notify_one();
+                self.release_miss.notified().await;
+            }
+            if self.suspended.load(Ordering::SeqCst) {
+                return Err(AuthError::Unauthorized);
+            }
+            Ok(Session {
+                id: Id::now_v7(),
+                user_id: self.user,
+                tenant_id: self.tenant,
+                token_digest: digest.to_vec(),
+                expires_at: now + Duration::hours(1),
+            })
+        }
+        async fn revoke_session(
+            &self,
+            _digest: &[u8],
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn create_one_time(
+            &self,
+            _proof: &OneTime,
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn consume_one_time(
+            &self,
+            _purpose: Purpose,
+            _digest: &[u8],
+            _hash: Option<&str>,
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<Id, AuthError> {
+            Err(AuthError::Unauthorized)
+        }
+        async fn create_api_key(&self, _key: &ApiKey, _now: Timestamp) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn find_api_key(
+            &self,
+            _digest: &[u8],
+            _prefix: &str,
+            _now: Timestamp,
+        ) -> Result<ApiKey, AuthError> {
+            Err(AuthError::NotFound)
+        }
+        async fn insert_audit(
+            &self,
+            _event: &AuditEvent,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        async fn suspend_tenant(&self, _tenant: Id, _now: Timestamp) -> Result<(), AuthError> {
+            self.suspended.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn set_membership_status(
+            &self,
+            membership: Id,
+            status: MembershipStatus,
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<Membership, AuthError> {
+            if status != MembershipStatus::Active {
+                self.suspended.store(true, Ordering::SeqCst);
+            }
+            Ok(Membership {
+                id: membership,
+                tenant_id: self.tenant,
+                user_id: self.user,
+                status,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_does_not_hold_lock_during_miss_and_invalidates_on_suspend() {
+        let tenant = Id::now_v7();
+        let user = Id::now_v7();
+        let membership = Id::now_v7();
+        let now = Timestamp::now_utc();
+        let key = [7u8; 32];
+        let cache = Arc::new(SessionCache::new(std::time::Duration::from_secs(60)));
+        let policy = Policy {
+            session_sliding: false,
+            ..Policy::default()
+        };
+
+        let mut slow_digest = vec![1u8];
+        slow_digest.extend_from_slice(&super::token_digest(&key, "session", "slow-token").0);
+
+        let store = Arc::new(SlowMissStore {
+            tenant,
+            user,
+            calls: AtomicUsize::new(0),
+            block_miss_once: AtomicBool::new(true),
+            slow_token_digest: slow_digest,
+            miss_entered: Notify::new(),
+            release_miss: Notify::new(),
+            suspended: AtomicBool::new(false),
+        });
+
+        let auth = Auth::new(&*store, key, policy).session_cache(Arc::clone(&cache));
+        // Warm cache with hot-token.
+        auth.resolve_session("hot-token", now).await.unwrap();
+        assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+        auth.resolve_session("hot-token", now).await.unwrap();
+        assert_eq!(store.calls.load(Ordering::SeqCst), 1, "served from cache");
+
+        // Start slow-token miss; pause inside find_session.
+        let store_miss = Arc::clone(&store);
+        let cache_miss = Arc::clone(&cache);
+        let miss_task = tokio::spawn(async move {
+            let auth_miss = Auth::new(&*store_miss, key, policy).session_cache(cache_miss);
+            auth_miss.resolve_session("slow-token", now).await
+        });
+        store.miss_entered.notified().await;
+
+        // While slow-token is blocked in store.find_session, cached hit completes without waiting.
+        let (hit_tx, hit_rx) = std::sync::mpsc::sync_channel(1);
+        let store_hit = Arc::clone(&store);
+        let cache_hit = Arc::clone(&cache);
+        let hit_task = tokio::spawn(async move {
+            let auth_hit = Auth::new(&*store_hit, key, policy).session_cache(cache_hit);
+            let res = auth_hit.resolve_session("hot-token", now).await;
+            let _ = hit_tx.send(res);
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+            if let Ok(res) = hit_rx.try_recv() {
+                res.expect("cached hit ok");
+                break;
+            }
+        }
+        assert!(
+            hit_task.is_finished(),
+            "cached hit must finish immediately without waiting on in-flight miss"
+        );
+        hit_task.await.unwrap();
+
+        // Suspend tenant while slow-token miss is still in flight; stale fill must be discarded.
+        auth.suspend_tenant(tenant, now).await.unwrap();
+        store.release_miss.notify_one();
+        let _ = miss_task.await.unwrap();
+
+        // Neither hot-token nor slow-token can be served from cache after suspend_tenant.
+        assert_eq!(
+            auth.resolve_session("hot-token", now).await,
+            Err(AuthError::Unauthorized)
+        );
+        assert_eq!(
+            auth.resolve_session("slow-token", now).await,
+            Err(AuthError::Unauthorized)
+        );
+
+        // Reactivate flag and verify set_membership_status also clears cache.
+        store.suspended.store(false, Ordering::SeqCst);
+        auth.resolve_session("hot-token", now).await.unwrap();
+        let before = store.calls.load(Ordering::SeqCst);
+        auth.set_membership_status(membership, MembershipStatus::Suspended, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            auth.resolve_session("hot-token", now).await,
+            Err(AuthError::Unauthorized)
+        );
+        assert!(store.calls.load(Ordering::SeqCst) > before);
+    }
+
+    #[tokio::test]
+    async fn zero_ttl_cache_bypasses_caching() {
+        let now = Timestamp::now_utc();
+        let store = SlowMissStore {
+            tenant: Id::now_v7(),
+            user: Id::now_v7(),
+            calls: AtomicUsize::new(0),
+            block_miss_once: AtomicBool::new(false),
+            slow_token_digest: vec![],
+            miss_entered: Notify::new(),
+            release_miss: Notify::new(),
+            suspended: AtomicBool::new(false),
+        };
+        let policy = Policy {
+            session_sliding: false,
+            ..Policy::default()
+        };
+        let auth = Auth::new(&store, [3u8; 32], policy)
+            .session_cache(Arc::new(SessionCache::new(std::time::Duration::ZERO)));
+        auth.resolve_session("tok", now).await.unwrap();
+        auth.resolve_session("tok", now).await.unwrap();
+        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(all(test, feature = "apikeys"))]
+mod api_key_scope_tests {
+    use super::validate_api_key_scopes;
+    use vaelx_auth_core::AuthError;
+
+    #[test]
+    fn rejects_wildcards_whitespace_and_disallowed_scopes() {
+        assert_eq!(
+            validate_api_key_scopes(&["*".to_owned()], None),
+            Err(AuthError::Invalid)
+        );
+        assert_eq!(
+            validate_api_key_scopes(&["billing:*".to_owned()], None),
+            Err(AuthError::Invalid)
+        );
+        assert_eq!(
+            validate_api_key_scopes(&[" ".to_owned()], None),
+            Err(AuthError::Invalid)
+        );
+        assert_eq!(
+            validate_api_key_scopes(&["read\0write".to_owned()], None),
+            Err(AuthError::Invalid)
+        );
+        assert_eq!(
+            validate_api_key_scopes(&["write".to_owned()], Some(&["read".to_owned()])),
+            Err(AuthError::Invalid)
+        );
+        assert_eq!(
+            validate_api_key_scopes(
+                &["read".to_owned(), "read".to_owned()],
+                Some(&["read".to_owned()])
+            ),
+            Ok(vec!["read".to_owned()])
         );
     }
 }

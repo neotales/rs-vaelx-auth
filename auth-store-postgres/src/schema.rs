@@ -18,8 +18,31 @@ pub struct PostgresModuleSpec {
     pub fingerprint: &'static str,
     /// DDL statements applied by version `1` of this module.
     pub sql: &'static str,
+    /// Optional schema evolution DDL statements applied by version `2` of this module.
+    pub v2_sql: Option<&'static str>,
     /// Schema-qualified relations (`(schema, table)`) owned by this module.
     pub managed_objects: &'static [(&'static str, &'static str)],
+}
+
+impl PostgresModuleSpec {
+    /// Build the ordered migration sequence (`v1`, and `v2` when present) for this module.
+    ///
+    /// # Errors
+    /// Returns [`neotales_migration::Error`] if a migration definition is malformed.
+    pub fn migrations(&self) -> Result<neotales_migration::Migrations, neotales_migration::Error> {
+        let mut list = vec![neotales_migration::Migration::new(
+            1, self.name, self.sql, None,
+        )?];
+        if let Some(v2_sql) = self.v2_sql {
+            list.push(neotales_migration::Migration::new(
+                2,
+                format!("{}_v2", self.name),
+                v2_sql,
+                None,
+            )?);
+        }
+        neotales_migration::Migrations::new(list)
+    }
 }
 
 const SCHEMA_NAME: &str = "public";
@@ -68,6 +91,21 @@ const SOCIAL_SQL: &str = "\
 CREATE TABLE \"public\".\"auth_social_state\"(id bytea PRIMARY KEY CHECK(octet_length(id)=16),tenant_id bytea NOT NULL REFERENCES \"public\".\"auth_tenant\"(id),provider text NOT NULL,token_digest bytea NOT NULL UNIQUE,expires_at bigint NOT NULL,consumed_at bigint,created_at bigint NOT NULL);
 CREATE TABLE \"public\".\"auth_social_identity\"(provider text NOT NULL,subject text NOT NULL,user_id bytea NOT NULL REFERENCES \"public\".\"auth_user\"(id),created_at bigint NOT NULL,PRIMARY KEY(provider,subject));
 CREATE INDEX \"auth_social_identity_user\" ON \"public\".\"auth_social_identity\"(user_id);";
+
+const CORE_V2_SQL: &str = "\
+ALTER TABLE \"public\".\"auth_membership\" ADD CONSTRAINT \"auth_membership_tenant_user\" UNIQUE (tenant_id, user_id);";
+
+const PASSKEYS_V2_SQL: &str = "\
+ALTER TABLE \"public\".\"auth_webauthn_challenge\" ADD COLUMN attempt_count bigint NOT NULL DEFAULT 0;
+ALTER TABLE \"public\".\"auth_webauthn_challenge\" ADD COLUMN replacement_password_hash text;";
+
+const SOCIAL_V2_SQL: &str = "\
+ALTER TABLE \"public\".\"auth_social_identity\" ADD COLUMN tenant_id bytea REFERENCES \"public\".\"auth_tenant\"(id);
+DELETE FROM \"public\".\"auth_social_identity\" s USING \"public\".\"auth_user\" u WHERE u.id=s.user_id AND u.deleted_at IS NOT NULL;
+UPDATE \"public\".\"auth_social_identity\" s SET tenant_id=u.tenant_id FROM \"public\".\"auth_user\" u WHERE u.id=s.user_id;
+ALTER TABLE \"public\".\"auth_social_identity\" ALTER COLUMN tenant_id SET NOT NULL;
+ALTER TABLE \"public\".\"auth_social_identity\" DROP CONSTRAINT \"auth_social_identity_pkey\";
+ALTER TABLE \"public\".\"auth_social_identity\" ADD CONSTRAINT \"auth_social_identity_pkey\" PRIMARY KEY (tenant_id, provider, subject);";
 
 const CORE_OBJECTS: &[(&str, &str)] = &[
     (SCHEMA_NAME, "auth_tenant"),
@@ -118,6 +156,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<PostgresModuleSpec> {
             enabled: true,
             fingerprint: CORE_FINGERPRINT,
             sql: CORE_SQL,
+            v2_sql: Some(CORE_V2_SQL),
             managed_objects: CORE_OBJECTS,
         },
         PostgresModuleSpec {
@@ -126,6 +165,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<PostgresModuleSpec> {
             enabled: modules.audit,
             fingerprint: "neotales-auth/postgres/auth_audit/v1",
             sql: AUDIT_SQL,
+            v2_sql: None,
             managed_objects: AUDIT_OBJECTS,
         },
         PostgresModuleSpec {
@@ -134,6 +174,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<PostgresModuleSpec> {
             enabled: modules.rbac,
             fingerprint: "neotales-auth/postgres/auth_rbac/v1",
             sql: RBAC_SQL,
+            v2_sql: None,
             managed_objects: RBAC_OBJECTS,
         },
         PostgresModuleSpec {
@@ -142,6 +183,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<PostgresModuleSpec> {
             enabled: modules.groups,
             fingerprint: "neotales-auth/postgres/auth_groups/v1",
             sql: GROUPS_SQL,
+            v2_sql: None,
             managed_objects: GROUPS_OBJECTS,
         },
         PostgresModuleSpec {
@@ -150,6 +192,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<PostgresModuleSpec> {
             enabled: modules.api_keys,
             fingerprint: "neotales-auth/postgres/auth_api_keys/v1",
             sql: API_KEYS_SQL,
+            v2_sql: None,
             managed_objects: API_KEY_OBJECTS,
         },
         PostgresModuleSpec {
@@ -158,14 +201,16 @@ pub fn module_specs(modules: AuthModules) -> Vec<PostgresModuleSpec> {
             enabled: modules.mfa,
             fingerprint: "neotales-auth/postgres/auth_mfa/v1",
             sql: MFA_SQL,
+            v2_sql: None,
             managed_objects: MFA_OBJECTS,
         },
         PostgresModuleSpec {
             name: "auth_passkeys",
             depends_on: &["auth_core"],
-            enabled: modules.passkeys,
+            enabled: modules.passkeys || modules.mfa,
             fingerprint: "neotales-auth/postgres/auth_passkeys/v1",
             sql: PASSKEYS_SQL,
+            v2_sql: Some(PASSKEYS_V2_SQL),
             managed_objects: PASSKEY_OBJECTS,
         },
         PostgresModuleSpec {
@@ -174,6 +219,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<PostgresModuleSpec> {
             enabled: modules.social,
             fingerprint: "neotales-auth/postgres/auth_social/v1",
             sql: SOCIAL_SQL,
+            v2_sql: Some(SOCIAL_V2_SQL),
             managed_objects: SOCIAL_OBJECTS,
         },
     ]

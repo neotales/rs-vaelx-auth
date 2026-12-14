@@ -19,8 +19,31 @@ pub struct MySqlModuleSpec {
     pub fingerprint: &'static str,
     /// DDL statements applied by version `1` of this module.
     pub sql: &'static str,
+    /// Optional schema evolution DDL statements applied by version `2` of this module.
+    pub v2_sql: Option<&'static str>,
     /// Unqualified table names owned by this module in the active database.
     pub managed_objects: &'static [&'static str],
+}
+
+impl MySqlModuleSpec {
+    /// Build the ordered migration sequence (`v1`, and `v2` when present) for this module.
+    ///
+    /// # Errors
+    /// Returns [`neotales_migration::Error`] if a migration definition is malformed.
+    pub fn migrations(&self) -> Result<neotales_migration::Migrations, neotales_migration::Error> {
+        let mut list = vec![neotales_migration::Migration::new(
+            1, self.name, self.sql, None,
+        )?];
+        if let Some(v2_sql) = self.v2_sql {
+            list.push(neotales_migration::Migration::new(
+                2,
+                format!("{}_v2", self.name),
+                v2_sql,
+                None,
+            )?);
+        }
+        neotales_migration::Migrations::new(list)
+    }
 }
 
 const CORE_SQL: &str = "\
@@ -65,6 +88,45 @@ const SOCIAL_SQL: &str = "\
 CREATE TABLE auth_social_state(id BINARY(16) PRIMARY KEY,tenant_id BINARY(16) NOT NULL REFERENCES auth_tenant(id),provider VARCHAR(64) NOT NULL,token_digest VARBINARY(64) NOT NULL UNIQUE,expires_at BIGINT NOT NULL,consumed_at BIGINT,created_at BIGINT NOT NULL);
 CREATE TABLE auth_social_identity(provider VARCHAR(64) NOT NULL,subject VARCHAR(255) NOT NULL,user_id BINARY(16) NOT NULL REFERENCES auth_user(id),created_at BIGINT NOT NULL,PRIMARY KEY(provider,subject),KEY auth_social_identity_user (user_id));";
 
+const CORE_V2_SQL: &str = "\
+ALTER TABLE auth_user ADD CONSTRAINT fk_auth_user_tenant FOREIGN KEY (tenant_id) REFERENCES auth_tenant(id);
+ALTER TABLE auth_password ADD CONSTRAINT fk_auth_password_user FOREIGN KEY (user_id) REFERENCES auth_user(id);
+ALTER TABLE auth_session ADD CONSTRAINT fk_auth_session_user FOREIGN KEY (user_id) REFERENCES auth_user(id), ADD CONSTRAINT fk_auth_session_tenant FOREIGN KEY (tenant_id) REFERENCES auth_tenant(id), ADD CONSTRAINT fk_auth_session_rotated FOREIGN KEY (rotated_from_id) REFERENCES auth_session(id);
+ALTER TABLE auth_one_time ADD CONSTRAINT fk_auth_one_time_user FOREIGN KEY (user_id) REFERENCES auth_user(id);
+ALTER TABLE auth_membership ADD UNIQUE KEY auth_membership_tenant_user (tenant_id, user_id), ADD CONSTRAINT fk_auth_membership_tenant FOREIGN KEY (tenant_id) REFERENCES auth_tenant(id), ADD CONSTRAINT fk_auth_membership_user FOREIGN KEY (user_id) REFERENCES auth_user(id);";
+
+const RBAC_V2_SQL: &str = "\
+ALTER TABLE auth_permission ADD CONSTRAINT fk_auth_permission_tenant FOREIGN KEY (tenant_id) REFERENCES auth_tenant(id);
+ALTER TABLE auth_role ADD CONSTRAINT fk_auth_role_tenant FOREIGN KEY (tenant_id) REFERENCES auth_tenant(id);
+ALTER TABLE auth_role_permission ADD CONSTRAINT fk_auth_role_permission_role FOREIGN KEY (role_id) REFERENCES auth_role(id), ADD CONSTRAINT fk_auth_role_permission_perm FOREIGN KEY (permission_id) REFERENCES auth_permission(id);
+ALTER TABLE auth_membership_role ADD CONSTRAINT fk_auth_membership_role_member FOREIGN KEY (membership_id) REFERENCES auth_membership(id), ADD CONSTRAINT fk_auth_membership_role_role FOREIGN KEY (role_id) REFERENCES auth_role(id);
+ALTER TABLE auth_invitation ADD CONSTRAINT fk_auth_invitation_tenant FOREIGN KEY (tenant_id) REFERENCES auth_tenant(id);
+ALTER TABLE auth_invitation_role ADD CONSTRAINT fk_auth_invitation_role_inv FOREIGN KEY (invitation_id) REFERENCES auth_invitation(id), ADD CONSTRAINT fk_auth_invitation_role_role FOREIGN KEY (role_id) REFERENCES auth_role(id);";
+
+const GROUPS_V2_SQL: &str = "\
+ALTER TABLE auth_group ADD CONSTRAINT fk_auth_group_tenant FOREIGN KEY (tenant_id) REFERENCES auth_tenant(id);
+ALTER TABLE auth_group_member ADD CONSTRAINT fk_auth_group_member_group FOREIGN KEY (group_id) REFERENCES auth_group(id), ADD CONSTRAINT fk_auth_group_member_member FOREIGN KEY (membership_id) REFERENCES auth_membership(id);
+ALTER TABLE auth_group_role ADD CONSTRAINT fk_auth_group_role_group FOREIGN KEY (group_id) REFERENCES auth_group(id), ADD CONSTRAINT fk_auth_group_role_role FOREIGN KEY (role_id) REFERENCES auth_role(id);";
+
+const API_KEYS_V2_SQL: &str = "\
+ALTER TABLE auth_service_account ADD CONSTRAINT fk_auth_service_account_tenant FOREIGN KEY (tenant_id) REFERENCES auth_tenant(id);
+ALTER TABLE auth_api_key ADD CONSTRAINT fk_auth_api_key_tenant FOREIGN KEY (tenant_id) REFERENCES auth_tenant(id), ADD CONSTRAINT fk_auth_api_key_user FOREIGN KEY (user_id) REFERENCES auth_user(id);";
+
+const MFA_V2_SQL: &str = "\
+ALTER TABLE auth_mfa ADD CONSTRAINT fk_auth_mfa_user FOREIGN KEY (user_id) REFERENCES auth_user(id);
+ALTER TABLE auth_recovery_code ADD CONSTRAINT fk_auth_recovery_code_user FOREIGN KEY (user_id) REFERENCES auth_user(id);";
+
+const PASSKEYS_V2_SQL: &str = "\
+ALTER TABLE auth_passkey ADD CONSTRAINT fk_auth_passkey_user FOREIGN KEY (user_id) REFERENCES auth_user(id);
+ALTER TABLE auth_webauthn_challenge ADD COLUMN attempt_count BIGINT NOT NULL DEFAULT 0, ADD COLUMN replacement_password_hash LONGTEXT, ADD CONSTRAINT fk_auth_webauthn_challenge_user FOREIGN KEY (user_id) REFERENCES auth_user(id);";
+
+const SOCIAL_V2_SQL: &str = "\
+ALTER TABLE auth_social_state ADD CONSTRAINT fk_auth_social_state_tenant FOREIGN KEY (tenant_id) REFERENCES auth_tenant(id);
+ALTER TABLE auth_social_identity ADD COLUMN tenant_id BINARY(16) NULL;
+DELETE s FROM auth_social_identity s INNER JOIN auth_user u ON u.id=s.user_id WHERE u.deleted_at IS NOT NULL;
+UPDATE auth_social_identity s INNER JOIN auth_user u ON u.id=s.user_id SET s.tenant_id=u.tenant_id;
+ALTER TABLE auth_social_identity MODIFY COLUMN tenant_id BINARY(16) NOT NULL, DROP PRIMARY KEY, ADD PRIMARY KEY (tenant_id, provider, subject), ADD CONSTRAINT fk_auth_social_identity_tenant FOREIGN KEY (tenant_id) REFERENCES auth_tenant(id), ADD CONSTRAINT fk_auth_social_identity_user FOREIGN KEY (user_id) REFERENCES auth_user(id);";
+
 const CORE_OBJECTS: &[&str] = &[
     "auth_tenant",
     "auth_user",
@@ -98,6 +160,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MySqlModuleSpec> {
             enabled: true,
             fingerprint: CORE_FINGERPRINT,
             sql: CORE_SQL,
+            v2_sql: Some(CORE_V2_SQL),
             managed_objects: CORE_OBJECTS,
         },
         MySqlModuleSpec {
@@ -106,6 +169,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MySqlModuleSpec> {
             enabled: modules.audit,
             fingerprint: "neotales-auth/mysql/auth_audit/v1",
             sql: AUDIT_SQL,
+            v2_sql: None,
             managed_objects: AUDIT_OBJECTS,
         },
         MySqlModuleSpec {
@@ -114,6 +178,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MySqlModuleSpec> {
             enabled: modules.rbac,
             fingerprint: "neotales-auth/mysql/auth_rbac/v1",
             sql: RBAC_SQL,
+            v2_sql: Some(RBAC_V2_SQL),
             managed_objects: RBAC_OBJECTS,
         },
         MySqlModuleSpec {
@@ -122,6 +187,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MySqlModuleSpec> {
             enabled: modules.groups,
             fingerprint: "neotales-auth/mysql/auth_groups/v1",
             sql: GROUPS_SQL,
+            v2_sql: Some(GROUPS_V2_SQL),
             managed_objects: GROUPS_OBJECTS,
         },
         MySqlModuleSpec {
@@ -130,6 +196,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MySqlModuleSpec> {
             enabled: modules.api_keys,
             fingerprint: "neotales-auth/mysql/auth_api_keys/v1",
             sql: API_KEYS_SQL,
+            v2_sql: Some(API_KEYS_V2_SQL),
             managed_objects: API_KEY_OBJECTS,
         },
         MySqlModuleSpec {
@@ -138,14 +205,16 @@ pub fn module_specs(modules: AuthModules) -> Vec<MySqlModuleSpec> {
             enabled: modules.mfa,
             fingerprint: "neotales-auth/mysql/auth_mfa/v1",
             sql: MFA_SQL,
+            v2_sql: Some(MFA_V2_SQL),
             managed_objects: MFA_OBJECTS,
         },
         MySqlModuleSpec {
             name: "auth_passkeys",
             depends_on: &["auth_core"],
-            enabled: modules.passkeys,
+            enabled: modules.passkeys || modules.mfa,
             fingerprint: "neotales-auth/mysql/auth_passkeys/v1",
             sql: PASSKEYS_SQL,
+            v2_sql: Some(PASSKEYS_V2_SQL),
             managed_objects: PASSKEY_OBJECTS,
         },
         MySqlModuleSpec {
@@ -154,6 +223,7 @@ pub fn module_specs(modules: AuthModules) -> Vec<MySqlModuleSpec> {
             enabled: modules.social,
             fingerprint: "neotales-auth/mysql/auth_social/v1",
             sql: SOCIAL_SQL,
+            v2_sql: Some(SOCIAL_V2_SQL),
             managed_objects: SOCIAL_OBJECTS,
         },
     ]

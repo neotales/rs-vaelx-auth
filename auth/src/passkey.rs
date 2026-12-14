@@ -1,5 +1,9 @@
 //! Passkey registration and login.
 //!
+//! Only the built-in SQLite adapter (`vaelx-auth-store-sqlite`) implements passkey persistence
+//! (`AuthStore::supports_passkeys() == true`). Built-in PostgreSQL, MySQL, and MSSQL adapters
+//! return [`AuthError::Unsupported`] for passkey operations.
+//!
 //! The relying party id and origin are arguments. They are not stored, and they are not
 //! constants of this crate. Between begin and finish the ceremony state is JSON in the
 //! store's ceremony column; the challenge column keeps the raw challenge bytes. Finish

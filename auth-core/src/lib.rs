@@ -34,9 +34,31 @@ pub enum AuthError {
     /// the caller. Reconcile persisted state before retrying; some one-time
     /// operations cannot be safely repeated.
     Store,
+    /// The database mutation already committed, but external [`AuditHook`] delivery
+    /// failed under [`AuditHookMode::Strict`]. Do not replay non-idempotent writes
+    /// without reconciling persisted state.
+    AuditDelivery,
     /// The store adapter does not implement the operation.
     Unsupported,
 }
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized => f.write_str("unauthorized authentication operation"),
+            Self::NotFound => f.write_str("authentication record not found"),
+            Self::Invalid => f.write_str("invalid authentication input"),
+            Self::Conflict => f.write_str("authentication conflict"),
+            Self::Store => f.write_str("authentication storage or cryptographic failure"),
+            Self::AuditDelivery => f.write_str(
+                "authentication mutation committed but strict audit hook delivery failed",
+            ),
+            Self::Unsupported => f.write_str("unsupported authentication operation"),
+        }
+    }
+}
+
+impl std::error::Error for AuthError {}
 
 /// Persisted password state. Debug deliberately omits the hash.
 #[derive(Clone, PartialEq, Eq)]
@@ -357,7 +379,10 @@ pub struct AuthModules {
     pub api_keys: bool,
     /// Enable `auth_mfa` and `auth_recovery_code`.
     pub mfa: bool,
-    /// Enable `auth_passkey` and `auth_webauthn_challenge`.
+    /// Enable `auth_passkey` and `auth_webauthn_challenge` (also provisioned whenever `mfa` is
+    /// enabled because MFA login challenges share `auth_webauthn_challenge`). Only
+    /// `vaelx-auth-store-sqlite` implements runtime passkey persistence; PostgreSQL, MySQL, and
+    /// MSSQL return [`AuthError::Unsupported`] (`AuthStore::supports_passkeys() == false`).
     pub passkeys: bool,
     /// Enable `auth_social_state` and `auth_social_identity`.
     pub social: bool,
@@ -433,7 +458,10 @@ impl AuthModules {
         self
     }
 
-    /// Toggles the `auth_passkeys` module.
+    /// Toggles the `auth_passkeys` module (`auth_passkey` and `auth_webauthn_challenge`).
+    ///
+    /// Only the SQLite adapter supports runtime passkeys; server SQL adapters install the shared
+    /// challenge schema when MFA is enabled and report `supports_passkeys() == false`.
     #[must_use]
     pub const fn with_passkeys(mut self, enabled: bool) -> Self {
         self.passkeys = enabled;
@@ -634,7 +662,8 @@ pub trait AuthStore: Send + Sync {
         let _ = (user, digest, now);
         Err(AuthError::Unsupported)
     }
-    /// Store a short-lived pending-login digest mapped to its session identity.
+    /// Store a short-lived pending-login digest mapped to its session identity, expected password
+    /// hash, and optional legacy bcrypt replacement Argon2id hash.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     async fn create_mfa_pending(
@@ -643,12 +672,22 @@ pub trait AuthStore: Send + Sync {
         user: Id,
         tenant: Id,
         expected_hash: &str,
+        replacement_hash: Option<&str>,
         expires: Timestamp,
     ) -> Result<(), AuthError> {
-        let _ = (digest, user, tenant, expected_hash, expires);
+        let _ = (
+            digest,
+            user,
+            tenant,
+            expected_hash,
+            replacement_hash,
+            expires,
+        );
         Err(AuthError::Unsupported)
     }
-    /// Consume a pending digest and atomically insert its session. Invalid/expired tokens are unauthorized.
+    /// Consume a pending digest, reset failures/lockout, apply any stored replacement hash, update
+    /// `last_login_at`, and atomically insert session + optional audit row.
+    /// Invalid/expired tokens are unauthorized.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     async fn complete_mfa_login(
@@ -656,15 +695,45 @@ pub trait AuthStore: Send + Sync {
         digest: &[u8],
         session: &Session,
         recovery_digest: Option<&[u8]>,
+        audit: Option<AuditEvent>,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _ = (digest, session, recovery_digest, now);
+        let _ = (digest, session, recovery_digest, audit, now);
         Err(AuthError::Unsupported)
     }
-    /// Resolve the user associated with an unexpired MFA challenge without consuming it.
+    /// Atomically record one failed MFA attempt on an unexpired, unconsumed login challenge.
+    ///
+    /// Increments the challenge attempt counter (consuming/invalidating it once
+    /// `attempt_count >= max_attempts`), applies password-account failure lockout counting,
+    /// and persists the optional denial audit row in the same transaction.
+    ///
+    /// Returns [`AuthError::Unauthorized`] if the challenge is missing, expired, or consumed.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_mfa_failure(
+        &self,
+        digest: &[u8],
+        max_attempts: i32,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+        until: Timestamp,
+        limit: i32,
+    ) -> Result<(), AuthError> {
+        let _ = (digest, max_attempts, audit, now, until, limit);
+        Err(AuthError::Unsupported)
+    }
+    /// Resolve the user associated with an unexpired, unconsumed MFA challenge without consuming it.
     async fn mfa_pending_user(&self, digest: &[u8], now: Timestamp) -> Result<Id, AuthError> {
         let _ = (digest, now);
         Err(AuthError::Unsupported)
+    }
+    /// Whether this store implements runtime passkey ceremonies and credential persistence.
+    ///
+    /// Only built-in SQLite supports passkeys when its `passkeys` module is active; built-in
+    /// PostgreSQL, MySQL, and MSSQL adapters return `false`.
+    fn supports_passkeys(&self) -> bool {
+        false
     }
     /// Store a passkey ceremony. `challenge` is the raw challenge bytes. `ceremony` is the
     /// serialized registration or authentication state. The relying party id and origin are not
@@ -1153,6 +1222,26 @@ pub trait AuthStore: Send + Sync {
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     async fn record_api_key_use(&self, key: Id, now: Timestamp) -> Result<(), AuthError> {
         let _ = (key, now);
+        Err(AuthError::Unsupported)
+    }
+    /// Revoke `old_key` (owned by `user` and live at `now`) and insert `new_key` in a single
+    /// transaction after validating/attenuating `new_key.scopes` against the previous key's
+    /// scopes, returning the persisted [`ApiKey`].
+    ///
+    /// Missing/revoked/expired/unowned `old_key` returns [`AuthError::NotFound`]. A non-empty
+    /// `new_key.scopes` whose intersection with the prior key's scopes is empty returns
+    /// [`AuthError::Invalid`]. When `audit` is `Some`, its row commits in the same transaction.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    async fn rotate_api_key(
+        &self,
+        user: Id,
+        old_key: Id,
+        new_key: &ApiKey,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<ApiKey, AuthError> {
+        let _ = (user, old_key, new_key, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Validate and append an event; no update/delete API exists. A mutation that

@@ -4,8 +4,7 @@ use neotales_dbapi::{Pool, QueryOptions, Value};
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 use time::Duration;
 use vaelx_auth::{
-    Auth, FinishedSignIn, IntoFinishedSignIn, IssuedSession, Policy, SignInOutcome, hash_password,
-    verify_password,
+    Auth, FinishedSignIn, IssuedSession, Policy, SignInOutcome, hash_password, verify_password,
 };
 use vaelx_auth_core::{AuthError, AuthStore, Id, MembershipStatus, Purpose, Timestamp};
 use vaelx_auth_store_sqlite::{SqliteStore, open};
@@ -39,11 +38,7 @@ async fn sign_in<S: AuthStore>(
     } else {
         SignInOutcome::Failed
     };
-    match auth
-        .finish_sign_in(attempt, outcome, now)
-        .await?
-        .into_finished_sign_in()
-    {
+    match auth.finish_sign_in(attempt, outcome, now).await? {
         FinishedSignIn::Session(session) => Ok(session),
         FinishedSignIn::PendingToken(_) => panic!("unexpected MFA challenge"),
     }

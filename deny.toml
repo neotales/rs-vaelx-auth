@@ -19,15 +19,15 @@ version = 2
 yanked = "deny"
 unmaintained = "transitive"
 ignore = [
-  # rustls-pemfile 2.2.0 is pulled transitively by neotales-dbapi-tls 0.0.0-alpha.3
-  # (behind postgres, mysql, and mariadb features in store adapters and laravel-auth);
-  # delete when neotales-dbapi-tls migrates to rustls-pki-types::pem::PemObject.
-  { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 is a transitive dependency of neotales-dbapi-tls 0.0.0-alpha.3 (postgres/mysql features); delete when neotales-dbapi-tls migrates to rustls-pki-types" },
   # astral-tokio-tar 0.6.4 is pulled only by dev-dependency testcontainers 0.28.0
   # in vaelx-auth-store-postgres (never shipped in library builds). Delete when
   # testcontainers drops astral-tokio-tar.
   { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar 0.6.4 is a dev-dependency-only transitive dep of testcontainers 0.28.0 in vaelx-auth-store-postgres; delete when testcontainers replaces astral-tokio-tar" },
 ]
+# Note: Cargo.lock also contains unactivated optional `chrono 0.4.46` (RUSTSEC-2026-0543,
+# via serde_with 3.25.0). Because it is inactive in the target feature graph, cargo-deny
+# emits advisory-not-detected if listed here, whereas cargo-audit scans all Cargo.lock
+# entries and ignores RUSTSEC-2026-0543 in audit.yml / release.yml.
 
 [licenses]
 allow = [

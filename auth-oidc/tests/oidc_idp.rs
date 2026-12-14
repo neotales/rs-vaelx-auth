@@ -286,3 +286,247 @@ fn explicit_eddsa_and_cross_algorithm_rotation_to_es384_remain_verifiable() {
         Some("vaelsgard")
     );
 }
+
+fn issue_code(
+    idp: &OidcProvider,
+    client_id: &str,
+    scope: &str,
+    challenge: &str,
+    email: &str,
+    now: Timestamp,
+) -> String {
+    idp.create_authorization_code(
+        &AuthorizeRequest {
+            client_id: client_id.to_owned(),
+            redirect_uri: "https://app.vaelspire.test/cb".to_owned(),
+            scope: scope.to_owned(),
+            nonce: None,
+            code_challenge: Some(challenge.to_owned()),
+            code_challenge_method: Some("S256".to_owned()),
+        },
+        AuthorizeSubject {
+            user_id: Id::now_v7(),
+            tenant_id: Id::now_v7(),
+            email: email.to_owned(),
+        },
+        now,
+    )
+    .expect("code")
+    .to_string()
+}
+
+fn assert_token_email(
+    idp: &OidcProvider,
+    verifier: &TokenVerifier,
+    access_token: &str,
+    now: Timestamp,
+    expected: Option<&str>,
+) {
+    assert_eq!(
+        verifier.verify(access_token, now).unwrap().email.as_deref(),
+        expected
+    );
+    assert_eq!(
+        idp.userinfo(access_token, now).unwrap().email.as_deref(),
+        expected
+    );
+}
+
+#[test]
+fn refresh_preserves_original_grant_scope_and_gates_email_claim() {
+    let now = Timestamp::now_utc();
+    let idp = OidcProvider::new(OidcProviderConfig::new(
+        "https://auth.vaelspire.test",
+        [4u8; 32],
+    ))
+    .expect("idp");
+    let reg = idp
+        .register_client(RegisterClientInput {
+            client_id: "spa".to_owned(),
+            name: "SPA".to_owned(),
+            tenant_id: Id::now_v7(),
+            redirect_uris: vec!["https://app.vaelspire.test/cb".to_owned()],
+            allowed_scopes: vec![
+                "openid".to_owned(),
+                "email".to_owned(),
+                "profile".to_owned(),
+                "offline_access".to_owned(),
+            ],
+            grant_types: vec![GrantType::AuthorizationCode, GrantType::RefreshToken],
+            confidential: false,
+        })
+        .expect("reg");
+
+    let verifier_bytes = b"pkce-verifier-with-sufficient-entropy-43-bytes-long";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier_bytes));
+    let verifier_str = std::str::from_utf8(verifier_bytes).unwrap();
+    let v = TokenVerifier::from_jwks(&idp.jwks().unwrap())
+        .unwrap()
+        .require_issuer("https://auth.vaelspire.test")
+        .require_token_use("access");
+
+    let code_no_email = issue_code(
+        &idp,
+        &reg.client.client_id,
+        "openid profile offline_access",
+        &challenge,
+        "hidden@vaelspire.test",
+        now,
+    );
+    let tok_no_email = idp
+        .exchange_authorization_code(
+            "spa",
+            None,
+            &code_no_email,
+            "https://app.vaelspire.test/cb",
+            Some(verifier_str),
+            now,
+        )
+        .expect("exchange");
+    assert_token_email(&idp, &v, &tok_no_email.access_token, now, None);
+
+    let code_full = issue_code(
+        &idp,
+        &reg.client.client_id,
+        "openid email profile offline_access",
+        &challenge,
+        "ada@vaelspire.test",
+        now,
+    );
+    let initial = idp
+        .exchange_authorization_code(
+            "spa",
+            None,
+            &code_full,
+            "https://app.vaelspire.test/cb",
+            Some(verifier_str),
+            now,
+        )
+        .expect("exchange");
+    let rt1 = initial.refresh_token.expect("rt1");
+    let narrowed = idp
+        .exchange_refresh_token("spa", None, &rt1, Some("openid"), now)
+        .expect("narrowed refresh");
+    assert_eq!(narrowed.scope, "openid");
+    assert_token_email(&idp, &v, &narrowed.access_token, now, None);
+
+    let rt2 = narrowed.refresh_token.expect("rt2");
+    let restored = idp
+        .exchange_refresh_token("spa", None, &rt2, None, now)
+        .expect("omitted scope refresh");
+    assert_eq!(restored.scope, "openid email profile offline_access");
+    assert_token_email(
+        &idp,
+        &v,
+        &restored.access_token,
+        now,
+        Some("ada@vaelspire.test"),
+    );
+}
+
+#[test]
+fn many_rotations_within_ttl_keep_verifiable_keys_and_cleanup_expires_old_entries() {
+    let t0 = Timestamp::from_unix_timestamp(1_800_000_000).unwrap();
+    let cfg = OidcProviderConfig::new("https://auth.vaelspire.test", [5u8; 32]);
+    let ttl_skew_end = t0 + cfg.access_token_ttl + time::Duration::seconds(301);
+    let rt_end = t0 + cfg.refresh_token_ttl + time::Duration::seconds(1);
+    let idp = OidcProvider::new(cfg).expect("idp");
+    let reg = idp
+        .register_client(RegisterClientInput {
+            client_id: "rot".to_owned(),
+            name: "Rotator".to_owned(),
+            tenant_id: Id::now_v7(),
+            redirect_uris: vec!["https://app.vaelspire.test/cb".to_owned()],
+            allowed_scopes: vec![
+                "openid".to_owned(),
+                "offline_access".to_owned(),
+                "vault:read".to_owned(),
+            ],
+            grant_types: vec![
+                GrantType::AuthorizationCode,
+                GrantType::RefreshToken,
+                GrantType::ClientCredentials,
+            ],
+            confidential: true,
+        })
+        .expect("reg");
+    let secret = reg.client_secret.expect("secret");
+
+    // Mint initial token under key 0, rotate 8 times while signing under each key -> all stay within TTL.
+    let first = idp
+        .exchange_client_credentials("rot", secret.as_str(), Some("vault:read"), t0)
+        .expect("first tok");
+    for _ in 0..8 {
+        idp.rotate_signing_key().expect("rotate");
+        let _ = idp
+            .exchange_client_credentials("rot", secret.as_str(), Some("vault:read"), t0)
+            .expect("tok");
+    }
+    let jwks = idp.jwks().expect("jwks");
+    assert_eq!(jwks.keys.len(), 9);
+    TokenVerifier::from_jwks(&jwks)
+        .unwrap()
+        .require_issuer("https://auth.vaelspire.test")
+        .require_token_use("access")
+        .verify(&first.access_token, t0)
+        .expect("initial token still verifies after 8 rotations within TTL");
+
+    // Advance fake clock past token TTL + retention skew -> retired keys are pruned cleanly.
+    let _ = idp
+        .exchange_client_credentials("rot", secret.as_str(), Some("vault:read"), ttl_skew_end)
+        .expect("post-expiry tok");
+    assert_eq!(idp.jwks().unwrap().keys.len(), 1);
+
+    // Flood auth codes across 12 windows and verify incremental expiry keeps map bounded.
+    let verifier_bytes = b"pkce-verifier-with-sufficient-entropy-43-bytes-long";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier_bytes));
+    for window in 0..12 {
+        let clock = t0 + time::Duration::minutes(window * 10);
+        for _ in 0..10 {
+            let _ = issue_code(
+                &idp,
+                "rot",
+                "openid offline_access",
+                &challenge,
+                "user@vaelspire.test",
+                clock,
+            );
+        }
+    }
+    let (codes, _, _) = idp.state_counts().expect("counts");
+    assert!(
+        codes <= 20,
+        "expired codes must be incrementally pruned, got {codes}"
+    );
+
+    // Issue refresh token at t0, advance past refresh TTL and verify it is swept cleanly.
+    let code = issue_code(
+        &idp,
+        "rot",
+        "openid offline_access",
+        &challenge,
+        "user@vaelspire.test",
+        t0,
+    );
+    let tok = idp
+        .exchange_authorization_code(
+            "rot",
+            Some(secret.as_str()),
+            &code,
+            "https://app.vaelspire.test/cb",
+            Some(std::str::from_utf8(verifier_bytes).unwrap()),
+            t0,
+        )
+        .expect("exchange");
+    assert!(tok.refresh_token.is_some());
+    assert_eq!(idp.state_counts().unwrap().1, 1);
+
+    let _ = idp
+        .exchange_client_credentials("rot", secret.as_str(), Some("vault:read"), rt_end)
+        .expect("advance past refresh ttl");
+    assert_eq!(
+        idp.state_counts().unwrap().1,
+        0,
+        "expired refresh token pruned"
+    );
+}

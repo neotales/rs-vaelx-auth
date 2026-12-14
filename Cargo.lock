@@ -268,15 +268,15 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "autocfg"
-version = "1.5.1"
+version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.19.0"
+version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
 dependencies = [
  "aws-lc-sys",
  "zeroize",
@@ -284,14 +284,13 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.47.0"
+version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
 dependencies = [
  "cc",
  "cmake",
  "dunce",
- "fs_extra",
  "pkg-config",
 ]
 
@@ -626,9 +625,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.13.0"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
+checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -819,9 +818,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.3"
+version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
+checksum = "6d1051564d50bd034562c2205b1757823903e6bdf5f9cc4b0bb1d3d757889010"
 dependencies = [
  "percent-encoding",
  "time",
@@ -1454,9 +1453,9 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.17"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flagset"
@@ -1495,12 +1494,6 @@ dependencies = [
  "rustix",
  "windows-sys 0.101.0",
 ]
-
-[[package]]
-name = "fs_extra"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "futures"
@@ -1652,9 +1645,9 @@ dependencies = [
 
 [[package]]
 name = "gimli"
-version = "0.34.0"
+version = "0.34.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
+checksum = "2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b"
 
 [[package]]
 name = "group"
@@ -1679,7 +1672,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "http",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "slab",
  "tokio",
  "tokio-util",
@@ -2129,9 +2122,9 @@ dependencies = [
 
 [[package]]
 name = "indexmap"
-version = "2.14.2"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
@@ -2549,7 +2542,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "inventory",
  "laravel-rust-core",
  "laravel-rust-macros",
@@ -2587,7 +2580,7 @@ dependencies = [
  "http",
  "http-body",
  "idna",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "inventory",
  "jiff 1.1.1",
  "laravel-rust-macros",
@@ -2715,7 +2708,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "idna",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "infer",
  "inventory",
  "ipnet",
@@ -3111,9 +3104,9 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.2.5"
+version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
 dependencies = [
  "libc",
  "wasi 0.11.1+wasi-snapshot-preview1",
@@ -3145,9 +3138,9 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "neotales-dbapi"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83ec3127d00b49a1d9400c6dc450e6becf18ebaf851613f7d37c5c002f7386eb"
+checksum = "186d85192bbcc91b4cd45c689382326345c5875c45fea7c257fae8a52573d4cf"
 dependencies = [
  "futures-core",
  "neotales-dbapi-macros",
@@ -3159,9 +3152,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-macros"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae8bdfa9d56742d55f6ebe9b71d9f92de23986c7c5dee2e7925245fda1f9e723"
+checksum = "e7174605bf11f3be11d8f0490c84cf382ebc3e1c2260ae0b3a4d3ddacf6fb984"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3170,12 +3163,13 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-mssql"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcdef63364f2a2613c298aeb6db3fbb78e1c28f7df642ac0deae691e56e5a61d"
+checksum = "d442174bff7c28172013c7c6b8d1576b091417d1c1d5c01eea360ce161734575"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
+ "rustix",
  "rustls",
  "tiberius",
  "tokio",
@@ -3186,9 +3180,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-mysql"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e8ee4cb9961c48d175d0f02546e1dea59a41fe5c818d7d8941b8619106d0ca6"
+checksum = "cc6f4a76738e8ba7f4799e900f32effd986acdff123635372036aa0cee87b8a3"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-tls",
@@ -3199,9 +3193,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-postgres"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb8cd3e8d2b7934f03914e370fc7183e4a846a3735eb43aeef9436a215db0cf6"
+checksum = "4fb62856d45b270ef3b408d9cfa2db27bbb1cc560ea44e7324f7fc72011afdc7"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
@@ -3212,9 +3206,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-sqlite"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c206e3682180e44159c538e644b110a9052e69901245c46d51d9f8cc0a4120e4"
+checksum = "655a2b6df1ca92896846e10bb5098ff4d74531c2a99a84a44b140eb3b6dcf433"
 dependencies = [
  "neotales-dbapi",
  "rusqlite",
@@ -3223,13 +3217,13 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-tls"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1a5639aae57bdabb8788de936f70849eb71a2b6686ec6949697f455fb5ffb74"
+checksum = "883cb74ab97b90f4927b4b7c7dafe86db0b0d5ef15c34791d5e40ec1ff0549d0"
 dependencies = [
  "neotales-dbapi",
+ "rustix",
  "rustls",
- "rustls-pemfile",
  "rustls-pki-types",
  "sha2 0.11.3",
  "tokio",
@@ -3239,9 +3233,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dea8dbee776384bdc4f7e54f9b93102991c7fe79177c67209a45374e2430873e"
+checksum = "e3e0ca184dd17099ad524ac2d8a5b2a9a76a8390607845836655d3e8b02d59f5"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
@@ -3250,9 +3244,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-mssql"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f3e1be8eeb748209edf0a9af898cd084edd90a83c170abc815fcaf35f3c70d2"
+checksum = "37accfbb11227f9b85e6a49b24f22d8dc19e12850432dc8abc48b34dd1f5dc16"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mssql",
@@ -3263,9 +3257,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-mysql"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f74a1a79a480e405a3cb0e33b50ff837356cbbc766c6d14292fbf305a790c02f"
+checksum = "9cfda8e696cdfe7b68c7acef945931c51d5043458add856058ec5e374b110fa3"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mysql",
@@ -3276,9 +3270,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-postgres"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21fa18da42ea27de1c7d098b948dcf63f7c192412ab3fada885af780d3e92e8e"
+checksum = "79548a908f6eb584dd5fbc1ba77a882ccdf7c749ab634bcb430ed93393197f6d"
 dependencies = [
  "neotales-dbapi",
  "neotales-migration",
@@ -3289,9 +3283,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-sqlite"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a22b1d46c869bc8576b81ea6f3ca86b71c8a28ccd4f0ba4065b4bfa46457182"
+checksum = "dce81692a39ff19cbe48a1d8ab04a8d7d3cf5d40cf67bf4a23a3dad867a2f9db"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-sqlite",
@@ -3301,9 +3295,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-mysql-wire"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "947c964388748ec100ec33067b2942e43813ca39fd13fc6f2841033a8ca2f748"
+checksum = "e179c1b9e3262cd9248567e80b8d565b08ff61d1dc9fec58af93374537ae934b"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -3316,24 +3310,24 @@ dependencies = [
 
 [[package]]
 name = "neotales-resilience"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10970181ef1cf83620cbe851ecdae8a35046a0b45ab3bac6aa75723bc4667425"
+checksum = "330d5b6145160e43485e2316b7bdcd3aa6f89c4427531f8bcea95c79f5c90f93"
 dependencies = [
  "neotales-retry",
 ]
 
 [[package]]
 name = "neotales-retry"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "620c549f75d1c9fe0494f69cc228db787cd255383cd30a71eecfbf989531c9db"
+checksum = "df16144f483b12768f1bb3aef32eaaa887dd0ca2df78ec6de9c79c586289df6d"
 
 [[package]]
 name = "neotales-tokio-postgres"
-version = "0.0.0-alpha.5"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79fdc99884be5a904db1c461685213ab839d216934d31cd8682fd6204717d6da"
+checksum = "f487a0c7bfd6d816ae318014606fd0bb9b4249ab89d4c497183b9f5428714c15"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -3352,6 +3346,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "whoami",
+ "zeroize",
 ]
 
 [[package]]
@@ -4233,9 +4228,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.48"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -4257,15 +4252,6 @@ dependencies = [
  "rustls-pki-types",
  "schannel",
  "security-framework",
-]
-
-[[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]
@@ -4494,7 +4480,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "itoa",
  "memchr",
  "serde",
@@ -4547,7 +4533,7 @@ dependencies = [
  "chrono",
  "hex",
  "indexmap 1.9.3",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "jiff 0.2.46",
  "jiff 1.1.1",
  "schemars 0.9.0",
@@ -4716,9 +4702,9 @@ checksum = "e8e2fb0f499abb4d162f2bedad68f5ef91a1682b5a03596ddb67efd37768d100"
 
 [[package]]
 name = "socket2"
-version = "0.6.5"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -5082,9 +5068,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",
@@ -5192,7 +5178,7 @@ checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
 dependencies = [
  "futures-core",
  "futures-util",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "pin-project-lite",
  "slab",
  "sync_wrapper",
@@ -5294,22 +5280,21 @@ dependencies = [
 
 [[package]]
 name = "tracing-attributes"
-version = "0.1.31"
+version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "tracing-core"
-version = "0.1.36"
+version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 dependencies = [
- "once_cell",
  "valuable",
 ]
 
@@ -5494,7 +5479,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5518,7 +5503,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-core"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -5528,7 +5513,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-e2e-axum"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "axum",
  "http",
@@ -5551,7 +5536,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-e2e-laravel"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "laravel-rust",
@@ -5571,12 +5556,12 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-oidc"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
  "ed25519-dalek",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "p384",
  "serde",
  "serde_json",
@@ -5591,7 +5576,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-store-mssql"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "neotales-dbapi",
@@ -5609,7 +5594,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-store-mysql"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "neotales-dbapi",
@@ -5627,7 +5612,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-store-postgres"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5647,7 +5632,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-store-sqlite"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5667,7 +5652,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth-verify"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5679,7 +5664,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-axum-auth"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -5698,7 +5683,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-laravel-auth"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5727,9 +5712,9 @@ dependencies = [
 
 [[package]]
 name = "vaelx-laravel-dbapi"
-version = "0.0.0-alpha.3"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "749f449f744947e4b8a54ebfee4266bd7fa3350051bfce39155984cdfca628ad"
+checksum = "902ed6f41fd1d894a4d391b1404df7925372a00e0b977d7ff2a6f464333e302a"
 dependencies = [
  "laravel-rust",
  "neotales-dbapi",

@@ -20,7 +20,7 @@ vjs .github/scripts/check-action-pins.vts
 vjs .github/scripts/check-msrv.vts
 vjs .github/scripts/check-e2e-non-publishing.vts
 # Set TAG to v plus the candidate's actual version:
-TAG=v0.0.0-alpha.4 vjs .github/scripts/check-release-tag.vts
+TAG=v0.1.0 vjs .github/scripts/check-release-tag.vts
 vjs .github/scripts/publish-plan.vts
 vjs .github/scripts/test-release-gates.vts
 cargo fmt --all -- --check
@@ -29,7 +29,7 @@ cargo test --workspace --locked --all-targets --all-features
 cargo test --workspace --locked --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --all-features --no-deps
 cargo deny --offline --locked check
-cargo audit --deny yanked --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0440 --ignore RUSTSEC-2026-0543
+cargo audit --deny yanked --ignore RUSTSEC-2026-0440 --ignore RUSTSEC-2026-0543
 ```
 
 The gate fixtures are offline and never upload. They must also work with

@@ -271,22 +271,35 @@ pub struct AuditHookEvent {
 }
 
 /// Controls whether an [`AuditHook`] delivery failure aborts the auth operation.
+///
+/// External audit hooks fire **post-commit**, after the underlying database write has already
+/// succeeded. Under [`AuditHookMode::Strict`], hook failures therefore return
+/// [`AuthError::AuditDelivery`] rather than rolling back or returning [`AuthError::Store`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AuditHookMode {
     /// Log/ignore hook errors so auth traffic keeps flowing when an external sink is degraded.
     #[default]
     BestEffort,
-    /// Propagate [`AuthError::Store`] to the caller when the hook returns an error.
+    /// Return [`AuthError::AuditDelivery`] when post-commit external hook delivery fails.
     Strict,
 }
 
-/// Asynchronous hook invoked for external audit pipelines (`rs-vaelx-audit`, SIEM, WORM archives).
+/// Asynchronous hook invoked post-commit for external audit pipelines (`rs-vaelx-audit`, SIEM,
+/// WORM archives).
+///
+/// Covered workflows match the local `auth_audit` event set (`auth.user.created`,
+/// `auth.session.issued`, `auth.session.denied`, `auth.session.revoked`, `auth.session.extended`,
+/// `auth.proof.issued`, `auth.email.verified`, `auth.password.reset`, `auth.password.changed`,
+/// `auth.email.changed`, `auth.user.deleted`, `auth.membership.created`, `auth.membership.updated`,
+/// `auth.invitation.issued`, `auth.invitation.accepted`, `auth.api_key.revoked`,
+/// `auth.passkey.registered`). Catalogue, tenant status, and group mutations do not emit events.
 #[async_trait]
 pub trait AuditHook: Send + Sync {
     /// Deliver one rich, secret-free [`AuditHookEvent`].
     ///
     /// # Errors
-    /// Returns [`AuthError::Store`] when delivery fails.
+    /// Returns [`AuthError::Store`] (or [`AuthError::AuditDelivery`]) when delivery fails; `Auth`
+    /// normalizes strict hook failures to [`AuthError::AuditDelivery`].
     async fn on_audit(&self, event: &AuditHookEvent) -> Result<(), AuthError>;
 }
 
