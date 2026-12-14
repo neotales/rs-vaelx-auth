@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use tracing_subscriber::EnvFilter;
-use vaelx_auth_e2e_laravel::{LaravelE2eConfig, build_app};
+use vaelx_auth_e2e_laravel::{CsrfPolicy, LaravelE2eConfig, build_app};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -42,11 +42,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let csrf = if static_dir.is_some() {
+        CsrfPolicy::Disabled
+    } else {
+        CsrfPolicy::DoubleSubmit
+    };
     let app = build_app(LaravelE2eConfig {
         db_path,
         tenant,
         app_url: format!("http://{bind}"),
         static_dir,
+        csrf,
         ..LaravelE2eConfig::default()
     });
     println!("vaelx-auth-e2e-laravel listening on http://{bind}");

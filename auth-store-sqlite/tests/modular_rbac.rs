@@ -509,6 +509,7 @@ async fn social_only_user_and_tenant_scoping_work() {
     assert_ne!(resigned.user_id, sess_a.user_id);
 }
 
+#[cfg(feature = "social")]
 async fn verify_social_user_one_time_flows(store: &SqliteStore, user_id: Id, now: Timestamp) {
     store
         .create_one_time(

@@ -19,9 +19,10 @@ use serde_json::{Value, json};
 use time::Duration;
 use vaelx_auth::{FinishedSignIn, SignInOutcome, hash_password, verify_password};
 use vaelx_auth_core::User;
+pub use vaelx_laravel_auth::CsrfPolicy;
 use vaelx_laravel_auth::{
-    AuthMethod, CsrfPolicy, Id, Timestamp, TokenKind, VaelAuth, VaelAuthConfig, VaelAuthExt,
-    VaelGuard, VaelUser,
+    AuthMethod, Id, Timestamp, TokenKind, VaelAuth, VaelAuthConfig, VaelAuthExt, VaelGuard,
+    VaelUser,
 };
 use vaelx_laravel_dbapi::{DbapiConfig, DbapiExt};
 use zeroize::Zeroizing;
@@ -56,6 +57,8 @@ pub struct LaravelE2eConfig {
     pub static_dir: Option<PathBuf>,
     /// Keyed BLAKE3 digest key for `vaelx-laravel-auth`.
     pub digest_key: [u8; 32],
+    /// CSRF enforcement mode for built-in auth routes.
+    pub csrf: CsrfPolicy,
 }
 
 impl Default for LaravelE2eConfig {
@@ -66,6 +69,7 @@ impl Default for LaravelE2eConfig {
             app_url: "http://127.0.0.1:4200".to_owned(),
             static_dir: None,
             digest_key: [0x42_u8; 32],
+            csrf: CsrfPolicy::DoubleSubmit,
         }
     }
 }
@@ -96,7 +100,7 @@ pub fn build_app(config: LaravelE2eConfig) -> Application {
     let auth_cfg = VaelAuthConfig::from_dbapi(&config.tenant, config.digest_key)
         .prefix("/api/auth")
         .cookie_secure(false)
-        .csrf(CsrfPolicy::Disabled)
+        .csrf(config.csrf)
         .api_keys("vael")
         .roles(true)
         .auditing(true)

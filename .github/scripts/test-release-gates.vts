@@ -811,8 +811,8 @@ jobs:
     for (const pkgName of PACKAGES) {
       const pkgDir = PACKAGE_DIRS[pkgName]!;
       rootToml = rootToml.replace(
-        new RegExp(`${pkgName} = \\{ path = "${pkgDir}", version = "[^"]+" \\}`),
-        `${pkgName} = { path = "${pkgDir}", version = "${rootPin}" }`,
+        new RegExp(`(${pkgName} = \\{ path = "${pkgDir}", version = )"[^"]+"((?:, [^}]+)? \\})`),
+        `$1"${rootPin}"$2`,
       );
     }
     writeFileSync(join(copy, "Cargo.toml"), rootToml);

@@ -1,6 +1,7 @@
 //! Configuration builders for [`crate::VaelAuthServiceProvider`].
 
 use std::fmt;
+#[cfg(feature = "sqlite")]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,24 +93,14 @@ pub enum TokenKind {
 pub type ProofCallback = Arc<dyn Fn(&str, TokenKind, &Secret) + Send + Sync>;
 
 /// Rules for resolving the active tenant per incoming HTTP request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TenantResolutionConfig {
     /// Optional request header carrying an explicit tenant slug (e.g. `x-vael-tenant`).
     pub header_name: Option<String>,
     /// Mapping from request `Host` (lowercased, without port; or `*.domain`) to tenant slug.
     pub host_map: std::collections::BTreeMap<String, String>,
-    /// Automatically call `create_tenant` on first request for a resolved slug (default `true`).
+    /// Automatically call `create_tenant` on first request for a resolved slug (default `false`).
     pub auto_create: bool,
-}
-
-impl Default for TenantResolutionConfig {
-    fn default() -> Self {
-        Self {
-            header_name: None,
-            host_map: std::collections::BTreeMap::new(),
-            auto_create: true,
-        }
-    }
 }
 
 /// Top-level configuration for [`crate::VaelAuthServiceProvider`].
@@ -126,6 +117,8 @@ pub struct VaelAuthConfig {
     pub(crate) key_error: Option<String>,
     pub(crate) prefix: String,
     pub(crate) mount_routes: bool,
+    pub(crate) mount_admin_routes: bool,
+    pub(crate) admin_roles: Vec<String>,
     pub(crate) session_cookie: String,
     pub(crate) csrf_cookie: String,
     pub(crate) csrf_header: String,
@@ -142,10 +135,14 @@ pub struct VaelAuthConfig {
     pub(crate) modules_override: Option<AuthModules>,
     pub(crate) migration_ledger: Option<String>,
     pub(crate) api_key_prefix: Option<String>,
+    pub(crate) api_key_allowed_scopes: Option<Vec<String>>,
+    pub(crate) passkey_rp_id: Option<String>,
+    pub(crate) passkey_origin: Option<String>,
     pub(crate) policy: Policy,
     pub(crate) session_cache_ttl: Duration,
     pub(crate) on_proof: Option<ProofCallback>,
     pub(crate) trust_proxy: bool,
+    pub(crate) trusted_proxy_hops: usize,
     pub(crate) register_laravel_session_guard: bool,
 }
 
@@ -161,6 +158,8 @@ impl fmt::Debug for VaelAuthConfig {
             )
             .field("prefix", &self.prefix)
             .field("mount_routes", &self.mount_routes)
+            .field("mount_admin_routes", &self.mount_admin_routes)
+            .field("admin_roles", &self.admin_roles)
             .field("session_cookie", &self.session_cookie)
             .field("csrf_cookie", &self.csrf_cookie)
             .field("cookie_secure", &self.cookie_secure)
@@ -176,9 +175,13 @@ impl fmt::Debug for VaelAuthConfig {
             .field("modules_override", &self.modules_override)
             .field("migration_ledger", &self.migration_ledger)
             .field("api_key_prefix", &self.api_key_prefix)
+            .field("api_key_allowed_scopes", &self.api_key_allowed_scopes)
+            .field("passkey_rp_id", &self.passkey_rp_id)
+            .field("passkey_origin", &self.passkey_origin)
             .field("session_cache_ttl", &self.session_cache_ttl)
             .field("on_proof", &self.on_proof.is_some())
             .field("trust_proxy", &self.trust_proxy)
+            .field("trusted_proxy_hops", &self.trusted_proxy_hops)
             .field(
                 "register_laravel_session_guard",
                 &self.register_laravel_session_guard,
@@ -198,6 +201,8 @@ impl VaelAuthConfig {
             key_error: None,
             prefix: "/auth".to_owned(),
             mount_routes: true,
+            mount_admin_routes: false,
+            admin_roles: vec!["owner".to_owned(), "admin".to_owned()],
             session_cookie: DEFAULT_SESSION_COOKIE.to_owned(),
             csrf_cookie: DEFAULT_CSRF_COOKIE.to_owned(),
             csrf_header: "x-csrf-token".to_owned(),
@@ -214,10 +219,14 @@ impl VaelAuthConfig {
             modules_override: None,
             migration_ledger: None,
             api_key_prefix: None,
+            api_key_allowed_scopes: None,
+            passkey_rp_id: None,
+            passkey_origin: None,
             policy: Policy::default(),
             session_cache_ttl: Duration::from_secs(5),
             on_proof: None,
             trust_proxy: false,
+            trusted_proxy_hops: 0,
             register_laravel_session_guard: false,
         }
     }
@@ -372,30 +381,7 @@ impl VaelAuthConfig {
         if let Some(ledger) = env.get::<String>("VAEL_AUTH_MIGRATION_LEDGER") {
             cfg.migration_ledger = Some(ledger);
         }
-        if let Some(prefix) = env.get::<String>("VAEL_AUTH_API_KEY_PREFIX") {
-            cfg.api_key_prefix = Some(prefix);
-        }
-        if let Some(hdr) = env.get::<String>("VAEL_AUTH_TENANT_HEADER") {
-            let trimmed = hdr.trim().to_ascii_lowercase();
-            if !trimmed.is_empty() {
-                cfg.tenant_resolution.header_name = Some(trimmed);
-            }
-        }
-        if let Some(hosts) = env.get::<String>("VAEL_AUTH_TENANT_HOSTS") {
-            for pair in hosts.split(',') {
-                if let Some((host, slug)) = pair.split_once('=') {
-                    let host = host.trim().to_ascii_lowercase();
-                    let slug = slug.trim().to_ascii_lowercase();
-                    if !host.is_empty() && !slug.is_empty() {
-                        cfg.tenant_resolution.host_map.insert(host, slug);
-                    }
-                }
-            }
-        }
-        if let Some(auto_create) = env.get::<bool>("VAEL_AUTH_TENANT_AUTO_CREATE") {
-            cfg.tenant_resolution.auto_create = auto_create;
-        }
-
+        apply_env_network_and_security(&mut cfg, env);
         cfg
     }
 
@@ -427,6 +413,30 @@ impl VaelAuthConfig {
     #[must_use]
     pub const fn mount_routes(mut self, mount: bool) -> Self {
         self.mount_routes = mount;
+        self
+    }
+
+    /// Enables or disables mounting Vael Auth tenant admin/RBAC/group/membership routes under
+    /// [`Self::prefix`] (default `false`). When enabled, routes are still gated behind an
+    /// authenticated session holding one of [`Self::admin_roles`].
+    #[must_use]
+    pub const fn mount_admin_routes(mut self, mount: bool) -> Self {
+        self.mount_admin_routes = mount;
+        self
+    }
+
+    /// Sets the tenant roles authorized to call Vael Auth admin routes (default `["owner", "admin"]`).
+    #[must_use]
+    pub fn admin_roles<I, S>(mut self, roles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.admin_roles = roles
+            .into_iter()
+            .map(Into::into)
+            .filter(|r| !r.trim().is_empty())
+            .collect();
         self
     }
 
@@ -564,6 +574,7 @@ impl VaelAuthConfig {
 
     /// Resolves the active migration ledger table name for this store configuration.
     #[must_use]
+    #[allow(clippy::match_wildcard_for_single_variants)]
     pub fn resolved_ledger(&self) -> &str {
         if let Some(ledger) = &self.migration_ledger {
             return ledger.as_str();
@@ -579,6 +590,50 @@ impl VaelAuthConfig {
     pub fn api_keys(mut self, prefix: impl Into<String>) -> Self {
         self.api_key_prefix = Some(prefix.into());
         self
+    }
+
+    /// Restricts newly minted and rotated API key scopes to an explicit allow-list (wildcards
+    /// such as `"*"` are always rejected).
+    #[must_use]
+    pub fn api_key_allowed_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.api_key_allowed_scopes = Some(
+            scopes
+                .into_iter()
+                .map(Into::into)
+                .filter(|s| !s.is_empty() && !s.contains('*'))
+                .collect(),
+        );
+        self
+    }
+
+    /// Configures the server-side `WebAuthn` relying party identifier (for example `"example.com"`).
+    ///
+    /// Passkey HTTP handlers require server-side configuration and never trust client JSON `rp_id`.
+    #[must_use]
+    pub fn passkey_rp_id(mut self, rp_id: impl Into<String>) -> Self {
+        let trimmed = rp_id.into().trim().to_owned();
+        self.passkey_rp_id = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// Configures the server-side `WebAuthn` expected origin (for example `"https://app.example.com"`).
+    ///
+    /// Passkey HTTP handlers never trust client JSON `origin`.
+    #[must_use]
+    pub fn passkey_origin(mut self, origin: impl Into<String>) -> Self {
+        let trimmed = origin.into().trim().to_owned();
+        self.passkey_origin = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// Convenience setter configuring both server-side `WebAuthn` `rp_id` and `origin`.
+    #[must_use]
+    pub fn passkey(self, rp_id: impl Into<String>, origin: impl Into<String>) -> Self {
+        self.passkey_rp_id(rp_id).passkey_origin(origin)
     }
 
     /// Replaces the Vael Auth security [`Policy`].
@@ -605,10 +660,28 @@ impl VaelAuthConfig {
         self
     }
 
-    /// Trusts the first entry of `X-Forwarded-For` for audit IP capture (default `false`).
+    /// Trusts proxy headers (`X-Forwarded-Host` and rightmost `X-Forwarded-For` hop) when `true`.
+    ///
+    /// Sets `trusted_proxy_hops` to `1` when `trust` is `true` and `0` when `false`.
     #[must_use]
     pub const fn trust_proxy(mut self, trust: bool) -> Self {
         self.trust_proxy = trust;
+        if trust {
+            if self.trusted_proxy_hops == 0 {
+                self.trusted_proxy_hops = 1;
+            }
+        } else {
+            self.trusted_proxy_hops = 0;
+        }
+        self
+    }
+
+    /// Configures the number of trusted reverse proxies in front of this server for right-to-left
+    /// `X-Forwarded-For` client IP capture (default `0`, disabling proxy header trust).
+    #[must_use]
+    pub const fn trusted_proxy_hops(mut self, hops: usize) -> Self {
+        self.trusted_proxy_hops = hops;
+        self.trust_proxy = hops > 0;
         self
     }
 
@@ -691,4 +764,59 @@ fn parse_hex_key(raw: &str) -> Result<[u8; 32], String> {
             .map_err(|_| "VAEL_AUTH_KEY contains non-hexadecimal characters".to_owned())?;
     }
     Ok(out)
+}
+
+fn apply_env_network_and_security(cfg: &mut VaelAuthConfig, env: &laravel::config::Env) {
+    if let Some(prefix) = env.get::<String>("VAEL_AUTH_API_KEY_PREFIX") {
+        cfg.api_key_prefix = Some(prefix);
+    }
+    if let Some(hdr) = env.get::<String>("VAEL_AUTH_TENANT_HEADER") {
+        let trimmed = hdr.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            cfg.tenant_resolution.header_name = Some(trimmed);
+        }
+    }
+    if let Some(hosts) = env.get::<String>("VAEL_AUTH_TENANT_HOSTS") {
+        for pair in hosts.split(',') {
+            if let Some((host, slug)) = pair.split_once('=') {
+                let host = host.trim().to_ascii_lowercase();
+                let slug = slug.trim().to_ascii_lowercase();
+                if !host.is_empty() && !slug.is_empty() {
+                    cfg.tenant_resolution.host_map.insert(host, slug);
+                }
+            }
+        }
+    }
+    if let Some(auto_create) = env.get::<bool>("VAEL_AUTH_TENANT_AUTO_CREATE") {
+        cfg.tenant_resolution.auto_create = auto_create;
+    }
+    if let Some(mount_admin) = env.get::<bool>("VAEL_AUTH_MOUNT_ADMIN_ROUTES") {
+        cfg.mount_admin_routes = mount_admin;
+    }
+    if let Some(scopes) = env.get::<String>("VAEL_AUTH_API_KEY_ALLOWED_SCOPES") {
+        cfg.api_key_allowed_scopes = Some(
+            scopes
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('*'))
+                .map(str::to_owned)
+                .collect(),
+        );
+    }
+    if let Some(rp_id) = env.get::<String>("VAEL_AUTH_PASSKEY_RP_ID") {
+        let trimmed = rp_id.trim().to_owned();
+        if !trimmed.is_empty() {
+            cfg.passkey_rp_id = Some(trimmed);
+        }
+    }
+    if let Some(origin) = env.get::<String>("VAEL_AUTH_PASSKEY_ORIGIN") {
+        let trimmed = origin.trim().to_owned();
+        if !trimmed.is_empty() {
+            cfg.passkey_origin = Some(trimmed);
+        }
+    }
+    if let Some(hops) = env.get::<usize>("VAEL_AUTH_TRUSTED_PROXY_HOPS") {
+        cfg.trusted_proxy_hops = hops;
+        cfg.trust_proxy = hops > 0;
+    }
 }

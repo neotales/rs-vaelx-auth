@@ -18,6 +18,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use vaelx_auth::{SignInOutcome, hash_password, verify_password};
 use vaelx_auth_core::{AuthError, AuthStore, Id, Timestamp, User};
 use vaelx_auth_store_sqlite::{SqliteStore, open, open_memory};
+pub use vaelx_axum_auth::CsrfPolicy;
 use vaelx_axum_auth::{AuthenticatedUser, AxumAuth, AxumAuthMethod, axum_auth_router};
 use zeroize::Zeroizing;
 
@@ -32,6 +33,8 @@ pub struct AppConfig {
     pub static_dir: Option<PathBuf>,
     /// Keyed BLAKE3 digest key used for session/API-key hashing.
     pub digest_key: [u8; 32],
+    /// Cookie mutation CSRF enforcement policy.
+    pub csrf: CsrfPolicy,
 }
 
 impl Default for AppConfig {
@@ -41,6 +44,7 @@ impl Default for AppConfig {
             tenant: "acme".to_owned(),
             static_dir: None,
             digest_key: [0x42_u8; 32],
+            csrf: CsrfPolicy::DoubleSubmit,
         }
     }
 }
@@ -81,6 +85,7 @@ pub async fn build_router(config: AppConfig) -> Result<Router, AppInitError> {
 
     let auth = AxumAuth::new(store, tenant_id, config.digest_key)
         .cookie_secure(false)
+        .csrf(config.csrf)
         .api_keys("vael")
         .auditing(true);
 
@@ -101,7 +106,11 @@ pub async fn build_router(config: AppConfig) -> Result<Router, AppInitError> {
             axum::http::Method::DELETE,
             axum::http::Method::OPTIONS,
         ])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::HeaderName::from_static("x-csrf-token"),
+        ])
         .allow_credentials(true);
 
     let htmx_routes = Router::new()

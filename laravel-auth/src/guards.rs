@@ -26,10 +26,11 @@ fn extract_api_key(request: &Request) -> Option<&str> {
         .or_else(|| request.bearer_token())
 }
 
-/// Laravel [`RequestGuard`] authenticating requests via Vael Auth session cookies or API keys.
+/// Laravel [`RequestGuard`] authenticating requests via Vael Auth API keys or session cookies.
 ///
-/// Checks the configured Vael Auth session cookie first (when `session` is enabled), then falls
-/// back to `X-Api-Key` or `Authorization: Bearer <key>` (when `apikeys` is enabled).
+/// Checks explicit `X-Api-Key` or `Authorization: Bearer <key>` headers first (when `apikeys`
+/// is enabled, never falling back to a session cookie if an invalid API key is presented), and
+/// otherwise checks the configured Vael Auth session cookie (when `session` is enabled).
 #[derive(Debug, Clone)]
 pub struct VaelGuard {
     auth: Inject<VaelAuth>,
@@ -52,26 +53,31 @@ impl RequestGuard for VaelGuard {
             .resolve_for_headers(request.headers())
             .await
             .map_err(map_auth_error)?;
+        let _ = &auth;
+
+        if let Some(token) = extract_api_key(request) {
+            #[cfg(feature = "apikeys")]
+            {
+                return auth
+                    .authenticate_api_key(token)
+                    .await
+                    .map_err(map_auth_error);
+            }
+            #[cfg(not(feature = "apikeys"))]
+            {
+                let _ = token;
+                return Ok(None);
+            }
+        }
 
         #[cfg(feature = "session")]
         if let Some(cookie) = request.cookie(&auth.session_cookie)
             && !cookie.is_empty()
-            && let Some(user) = auth
+        {
+            return auth
                 .authenticate_session_cookie(&cookie)
                 .await
-                .map_err(map_auth_error)?
-        {
-            return Ok(Some(user));
-        }
-
-        #[cfg(feature = "apikeys")]
-        if let Some(token) = extract_api_key(request)
-            && let Some(user) = auth
-                .authenticate_api_key(token)
-                .await
-                .map_err(map_auth_error)?
-        {
-            return Ok(Some(user));
+                .map_err(map_auth_error);
         }
 
         Ok(None)
@@ -101,6 +107,7 @@ impl RequestGuard for VaelSessionGuard {
             .resolve_for_headers(request.headers())
             .await
             .map_err(map_auth_error)?;
+        let _ = &auth;
 
         #[cfg(feature = "session")]
         if let Some(cookie) = request.cookie(&auth.session_cookie)
@@ -138,6 +145,7 @@ impl RequestGuard for VaelApiKeyGuard {
             .resolve_for_headers(request.headers())
             .await
             .map_err(map_auth_error)?;
+        let _ = &auth;
 
         #[cfg(feature = "apikeys")]
         if let Some(token) = extract_api_key(request) {

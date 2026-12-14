@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
-use vaelx_auth_e2e_axum::{AppConfig, build_router};
+use vaelx_auth_e2e_axum::{AppConfig, CsrfPolicy, build_router};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -43,10 +43,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let csrf = if static_dir.is_some() {
+        CsrfPolicy::Disabled
+    } else {
+        CsrfPolicy::DoubleSubmit
+    };
     let router = build_router(AppConfig {
         db_path,
         tenant,
         static_dir,
+        csrf,
         ..AppConfig::default()
     })
     .await?;

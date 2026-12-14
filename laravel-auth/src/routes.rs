@@ -1,10 +1,16 @@
 //! Native Laravel `Router` endpoints implementing the Vael Auth HTTP auth contract.
 
+#[cfg(feature = "password")]
 use std::fmt;
+use std::net::IpAddr;
 
+#[cfg(feature = "session")]
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use laravel::axum::Json;
 use laravel::axum::body::to_bytes;
-use laravel::axum::http::{HeaderValue, StatusCode, header};
+#[cfg(feature = "session")]
+use laravel::axum::http::HeaderValue;
+use laravel::axum::http::{StatusCode, header};
 use laravel::axum::response::{IntoResponse as AxumIntoResponse, Response as AxumResponse};
 use laravel::container::Inject;
 use laravel::http::{Request, Response};
@@ -12,33 +18,37 @@ use laravel::routing::Router;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use subtle::ConstantTimeEq as _;
 #[cfg(feature = "session")]
 use vaelx_auth::SessionInfo;
 #[cfg(feature = "password")]
 use vaelx_auth::hash_password;
 #[cfg(all(feature = "password", feature = "session"))]
 use vaelx_auth::{FinishedSignIn, SignInOutcome, verify_dummy_password, verify_password};
-#[cfg(any(feature = "password", feature = "apikeys"))]
+#[cfg(all(feature = "apikeys", feature = "session"))]
 use vaelx_auth_core::User;
-use vaelx_auth_core::{AuthError, Id, Membership, MembershipStatus, Purpose, Timestamp};
+use vaelx_auth_core::{AuthError, Purpose, Timestamp};
+#[cfg(feature = "session")]
+use vaelx_auth_core::{Id, Membership};
 #[cfg(feature = "password")]
 use zeroize::Zeroizing;
 
 use crate::config::{CsrfPolicy, TokenKind, VaelAuthConfig};
+#[cfg(feature = "session")]
+use crate::middleware::RequireRole;
 use crate::service::{SharedAuthStore, VaelAuth};
 
 const MAX_AUTH_BODY_BYTES: usize = 1024 * 1024;
 
-/// Registers all enabled Vael Auth routes using **relative** paths directly on `route`.
+/// Registers user-facing Vael Auth routes using **relative** paths directly on `route`.
 ///
-/// Callers can invoke this inside `routing.web(...)` at the root (`/`) or inside any
-/// `route.prefix("/custom").middleware(...).group(|r| register_routes(r, &cfg))` group
-/// when [`VaelAuthConfig::mount_routes`] is `false`.
+/// Administrative tenant/RBAC/group/membership/invitation routes are NOT included here; mount
+/// them separately behind administrative authorization using [`register_admin_routes`], or opt in
+/// via [`VaelAuthConfig::mount_admin_routes`].
 pub fn register_routes(route: &mut Router, config: &VaelAuthConfig) {
     let has_proof_hook = config.on_proof.is_some();
     let enable_apikeys = cfg!(feature = "apikeys") && config.api_key_prefix.is_some();
     let enable_roles = config.roles;
-    let enable_groups = config.groups.unwrap_or(config.roles);
 
     #[cfg(feature = "password")]
     route.post("/sign-up", sign_up);
@@ -65,6 +75,9 @@ pub fn register_routes(route: &mut Router, config: &VaelAuthConfig) {
             route.post("/passkey/login/begin", passkey_login_begin);
             route.post("/passkey/login/finish", passkey_login_finish);
         }
+        if enable_roles {
+            route.post("/invitations/accept", accept_invitation);
+        }
     }
 
     if has_proof_hook {
@@ -88,52 +101,78 @@ pub fn register_routes(route: &mut Router, config: &VaelAuthConfig) {
         route.post("/password/reset", password_reset);
     }
 
-    route.post("/memberships", create_membership);
-    if has_proof_hook {
-        route.post("/invitations", issue_invitation);
-    }
-    route.post("/invitations/accept", accept_invitation);
-
     if enable_apikeys {
         #[cfg(feature = "apikeys")]
         {
             #[cfg(feature = "session")]
-            route.get("/api-keys", list_api_keys);
-            route.post("/api-keys", issue_api_key);
+            {
+                route.get("/api-keys", list_api_keys);
+                route.post("/api-keys", issue_api_key);
+                route.post("/api-keys/{id}/rotate", rotate_api_key);
+                route.delete("/api-keys/{id}", revoke_api_key);
+            }
             route.get("/api-keys/verify", verify_api_key);
-            #[cfg(feature = "session")]
-            route.post("/api-keys/{id}/rotate", rotate_api_key);
-            #[cfg(feature = "session")]
-            route.delete("/api-keys/{id}", revoke_api_key);
         }
     }
 
     if enable_roles {
-        route.get("/roles", list_roles);
-        route.post("/roles", create_role);
-        route.get("/permissions", list_permissions);
-        route.post("/permissions", create_permission);
-        route.post("/roles/{id}/permissions", grant_permission_to_role);
-        route.delete(
-            "/roles/{id}/permissions/{permission_id}",
-            revoke_permission_from_role,
-        );
-        route.post("/memberships/{id}/roles", assign_role_to_membership);
-        route.delete(
-            "/memberships/{id}/roles/{role_id}",
-            revoke_role_from_membership,
-        );
+        #[cfg(any(feature = "session", feature = "apikeys"))]
         route.get("/access", effective_access);
     }
+}
 
-    if enable_groups {
-        route.get("/groups", list_groups);
-        route.post("/groups", create_group);
-        route.get("/groups/{id}/members", list_group_members);
-        route.post("/groups/{id}/members", add_group_member);
-        route.delete("/groups/{id}/members/{membership_id}", remove_group_member);
-        route.post("/groups/{id}/roles", assign_role_to_group);
-        route.delete("/groups/{id}/roles/{role_id}", remove_role_from_group);
+/// Registers tenant administration, membership, invitation issuance, RBAC, and group management
+/// routes using **relative** paths directly on `route`, protected by [`crate::RequireRole`] for the
+/// configured [`VaelAuthConfig::admin_roles`] (default `["owner", "admin"]`) plus handler-level
+/// session, Origin/CSRF, and role enforcement.
+///
+/// Requires both the `session` feature and [`VaelAuthConfig::roles`] enabled; otherwise no routes
+/// are mounted (failing closed).
+pub fn register_admin_routes(route: &mut Router, config: &VaelAuthConfig) {
+    #[cfg(feature = "session")]
+    {
+        if !config.roles {
+            return;
+        }
+        let has_proof_hook = config.on_proof.is_some();
+        let enable_groups = config.groups.unwrap_or(config.roles);
+        let admin_roles = config.admin_roles.clone();
+        route
+            .middleware(RequireRole::any(admin_roles))
+            .group(move |admin| {
+                admin.post("/memberships", create_membership);
+                if has_proof_hook {
+                    admin.post("/invitations", issue_invitation);
+                }
+                admin.get("/roles", list_roles);
+                admin.post("/roles", create_role);
+                admin.get("/permissions", list_permissions);
+                admin.post("/permissions", create_permission);
+                admin.post("/roles/{id}/permissions", grant_permission_to_role);
+                admin.delete(
+                    "/roles/{id}/permissions/{permission_id}",
+                    revoke_permission_from_role,
+                );
+                admin.post("/memberships/{id}/roles", assign_role_to_membership);
+                admin.delete(
+                    "/memberships/{id}/roles/{role_id}",
+                    revoke_role_from_membership,
+                );
+
+                if enable_groups {
+                    admin.get("/groups", list_groups);
+                    admin.post("/groups", create_group);
+                    admin.get("/groups/{id}/members", list_group_members);
+                    admin.post("/groups/{id}/members", add_group_member);
+                    admin.delete("/groups/{id}/members/{membership_id}", remove_group_member);
+                    admin.post("/groups/{id}/roles", assign_role_to_group);
+                    admin.delete("/groups/{id}/roles/{role_id}", remove_role_from_group);
+                }
+            });
+    }
+    #[cfg(not(feature = "session"))]
+    {
+        let _ = (route, config);
     }
 }
 
@@ -143,11 +182,17 @@ pub(crate) fn mount_auth_routes(route: &mut Router, config: &VaelAuthConfig) {
 
     if trimmed.is_empty() {
         register_routes(route, &cfg);
+        if cfg.mount_admin_routes {
+            register_admin_routes(route, &cfg);
+        }
     } else {
         let prefix = format!("/{trimmed}");
-        route
-            .prefix(&prefix)
-            .group(move |r| register_routes(r, &cfg));
+        route.prefix(&prefix).group(move |r| {
+            register_routes(r, &cfg);
+            if cfg.mount_admin_routes {
+                register_admin_routes(r, &cfg);
+            }
+        });
     }
 }
 
@@ -215,6 +260,7 @@ struct ChangeEmailBody {
     email: String,
 }
 
+#[cfg(feature = "session")]
 #[derive(Deserialize)]
 struct MembershipBody {
     user_id: String,
@@ -222,6 +268,7 @@ struct MembershipBody {
     status: Option<String>,
 }
 
+#[cfg(feature = "session")]
 #[derive(Deserialize)]
 struct InvitationBody {
     email: String,
@@ -230,30 +277,35 @@ struct InvitationBody {
     role_ids: Vec<String>,
 }
 
+#[cfg(feature = "session")]
 #[derive(Deserialize)]
 struct NameBody {
     name: String,
 }
 
+#[cfg(feature = "session")]
 #[derive(Deserialize)]
 struct GroupMemberBody {
     membership_id: String,
 }
 
+#[cfg(feature = "session")]
 #[derive(Deserialize)]
 struct RoleIdBody {
     role_id: String,
 }
 
+#[cfg(feature = "session")]
 #[derive(Deserialize)]
 struct PermissionIdBody {
     permission_id: String,
 }
 
-#[cfg(feature = "apikeys")]
+#[cfg(all(feature = "apikeys", feature = "session"))]
 #[derive(Deserialize)]
 struct ApiKeyBody {
-    user_id: String,
+    #[serde(default)]
+    user_id: Option<String>,
     #[serde(default)]
     scopes: Vec<String>,
     expires_at: String,
@@ -268,26 +320,32 @@ struct RotateApiKeyBody {
 }
 
 #[cfg(feature = "passkey")]
-#[derive(Deserialize)]
-struct PasskeyPartyBody {
-    rp_id: String,
-    origin: String,
+#[derive(Default, Deserialize)]
+struct PasskeyRegisterBeginBody {
+    #[serde(default)]
+    rp_id: Option<String>,
+    #[serde(default)]
+    origin: Option<String>,
 }
 
 #[cfg(feature = "passkey")]
 #[derive(Deserialize)]
 struct PasskeyLoginBeginBody {
-    rp_id: String,
-    origin: String,
     email: String,
+    #[serde(default)]
+    rp_id: Option<String>,
+    #[serde(default)]
+    origin: Option<String>,
 }
 
 #[cfg(feature = "passkey")]
 #[derive(Deserialize)]
 struct PasskeyFinishBody {
-    rp_id: String,
-    origin: String,
     credential: serde_json::Value,
+    #[serde(default)]
+    rp_id: Option<String>,
+    #[serde(default)]
+    origin: Option<String>,
 }
 
 fn now() -> Timestamp {
@@ -326,18 +384,22 @@ fn ok_json(value: serde_json::Value) -> Response {
     Response::from_http((StatusCode::OK, Json(value)).into_response())
 }
 
+#[cfg(feature = "session")]
 fn created_json(value: serde_json::Value) -> Response {
     Response::from_http((StatusCode::CREATED, Json(value)).into_response())
 }
 
+#[cfg(any(feature = "password", feature = "session"))]
 fn no_content() -> Response {
     Response::from_http(StatusCode::NO_CONTENT.into_response())
 }
 
+#[cfg(feature = "session")]
 fn parse_id(value: &str) -> Result<Id, Response> {
     Id::parse_str(value).map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid identifier"))
 }
 
+#[cfg(feature = "session")]
 fn parse_time(value: &str) -> Result<Timestamp, Response> {
     Timestamp::parse(value, &time::format_description::well_known::Rfc3339)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid timestamp"))
@@ -359,13 +421,18 @@ fn localhost_origin(origin: &str) -> bool {
 }
 
 fn origin_ok(auth: &VaelAuth, request: &Request) -> bool {
-    let Some(origin) = request.header(header::ORIGIN) else {
-        return false;
-    };
-    match &auth.origins {
-        None => localhost_origin(origin),
-        Some(origins) => origins.iter().any(|allowed| allowed == origin),
+    if let Some(origin) = request.header(header::ORIGIN) {
+        if origin.is_empty() || origin == "null" {
+            return false;
+        }
+        return match &auth.origins {
+            None => localhost_origin(origin),
+            Some(origins) => origins.iter().any(|allowed| allowed == origin),
+        };
     }
+    request
+        .header("sec-fetch-site")
+        .is_some_and(|site| site.trim().eq_ignore_ascii_case("same-origin"))
 }
 
 fn csrf_ok(auth: &VaelAuth, request: &Request) -> bool {
@@ -378,7 +445,7 @@ fn csrf_ok(auth: &VaelAuth, request: &Request) -> bool {
             let Some(hdr) = request.header(auth.csrf_header.as_str()) else {
                 return false;
             };
-            !cookie.is_empty() && cookie == hdr
+            !cookie.is_empty() && bool::from(cookie.as_bytes().ct_eq(hdr.as_bytes()))
         }
     }
 }
@@ -397,6 +464,19 @@ async fn json_body<T: DeserializeOwned>(request: Request) -> Result<T, Response>
     let bytes = to_bytes(request.into_http().into_body(), MAX_AUTH_BODY_BYTES)
         .await
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid request"))?;
+    serde_json::from_slice(&bytes).map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid request"))
+}
+
+#[cfg(feature = "passkey")]
+async fn optional_json_body<T: DeserializeOwned + Default>(
+    request: Request,
+) -> Result<T, Response> {
+    let bytes = to_bytes(request.into_http().into_body(), MAX_AUTH_BODY_BYTES)
+        .await
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid request"))?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
     serde_json::from_slice(&bytes).map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid request"))
 }
 
@@ -433,13 +513,23 @@ fn call_for<'a>(
 }
 
 fn client_ip(auth: &VaelAuth, request: &Request) -> Option<String> {
-    if auth.trust_proxy
-        && let Some(forwarded) = request.header("x-forwarded-for")
-        && let Some(first) = forwarded.split(',').next()
-    {
-        let first = first.trim();
-        if !first.is_empty() {
-            return Some(first.to_owned());
+    if auth.trusted_proxy_hops > 0 {
+        let mut hops = Vec::new();
+        for value in request.headers().get_all("x-forwarded-for") {
+            let Ok(text) = value.to_str() else {
+                continue;
+            };
+            for part in text.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    hops.push(trimmed);
+                }
+            }
+        }
+        if let Some(candidate) = hops.into_iter().rev().nth(auth.trusted_proxy_hops - 1)
+            && let Ok(addr) = candidate.parse::<IpAddr>()
+        {
+            return Some(addr.to_string());
         }
     }
     let ip = request.ip();
@@ -450,14 +540,17 @@ fn client_ip(auth: &VaelAuth, request: &Request) -> Option<String> {
     }
 }
 
+#[cfg(feature = "session")]
 fn cookie_value(auth: &VaelAuth, name: &str, value: &str, http_only: bool) -> String {
     auth.format_cookie(name, value, http_only, false)
 }
 
+#[cfg(feature = "session")]
 fn cleared_cookie(auth: &VaelAuth, name: &str, http_only: bool) -> String {
     auth.format_cookie(name, "", http_only, true)
 }
 
+#[cfg(feature = "session")]
 fn append_cookie(response: &mut Response, value: &str) {
     if let Ok(header_val) = HeaderValue::from_str(value) {
         response
@@ -467,9 +560,28 @@ fn append_cookie(response: &mut Response, value: &str) {
 }
 
 #[cfg(feature = "session")]
+fn generate_csrf_token() -> Result<String, Response> {
+    let mut raw = [0_u8; 32];
+    getrandom::fill(&mut raw)
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?;
+    Ok(URL_SAFE_NO_PAD.encode(raw))
+}
+
+#[cfg(any(
+    all(feature = "password", feature = "session"),
+    feature = "email-signin",
+    feature = "passkey"
+))]
+fn rotate_csrf_cookie(auth: &VaelAuth, response: &mut Response) -> Result<(), Response> {
+    let token = generate_csrf_token()?;
+    let value = cookie_value(auth, &auth.csrf_cookie, &token, false);
+    append_cookie(response, &value);
+    Ok(())
+}
+
+#[cfg(feature = "session")]
 fn ensure_csrf_cookie(had_csrf_cookie: bool, auth: &VaelAuth, response: &mut Response) {
-    if !had_csrf_cookie {
-        let token = Id::now_v7().simple().to_string();
+    if !had_csrf_cookie && let Ok(token) = generate_csrf_token() {
         let value = cookie_value(auth, &auth.csrf_cookie, &token, false);
         append_cookie(response, &value);
     }
@@ -498,6 +610,7 @@ fn session_list_json(sessions: &[SessionInfo]) -> serde_json::Value {
     })
 }
 
+#[cfg(feature = "session")]
 fn membership_json(membership: &Membership) -> serde_json::Value {
     json!({
         "id": membership.id.to_string(),
@@ -525,21 +638,106 @@ async fn resolve_presented_session(
     if token.is_empty() {
         return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
     }
-    let (session, extended) = engine
-        .resolve_session_sliding(&token, now())
-        .await
-        .map_err(|_| fail(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let ts = now();
+    let (session, extended) = match engine.resolve_session_sliding(&token, ts).await {
+        Ok(res) => res,
+        Err(AuthError::Unauthorized | AuthError::NotFound) => {
+            return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
+        }
+        Err(err) => return Err(auth_error(err)),
+    };
     if session.tenant_id != auth.tenant_id() {
         return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
     }
     let refresh = if extended {
-        let ttl_secs = engine.call();
-        let _ = ttl_secs;
-        Some(cookie_value(auth, &auth.session_cookie, &token, true))
+        let max_age = (session.expires_at - ts).whole_seconds().max(0);
+        Some(auth.format_session_cookie_with_ttl(&token, max_age))
     } else {
         None
     };
     Ok((session, refresh))
+}
+
+#[cfg(feature = "session")]
+async fn require_admin_session(
+    auth: &VaelAuth,
+    request: &Request,
+    enforce_guard: bool,
+) -> Result<(VaelAuth, vaelx_auth_core::Session), Response> {
+    let scoped = scoped_auth(auth, request).await?;
+    if enforce_guard {
+        guard(&scoped, request)?;
+    }
+    let engine = scoped.engine();
+    let (sess, _) = resolve_presented_session(&scoped, &engine, request).await?;
+    if !scoped.roles {
+        return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    for role in &scoped.admin_roles {
+        match scoped.has_role(sess.user_id, role).await {
+            Ok(true) => return Ok((scoped, sess)),
+            Ok(false) => {}
+            Err(AuthError::Unsupported) => {
+                return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+            }
+            Err(err) => return Err(auth_error(err)),
+        }
+    }
+    Err(fail(StatusCode::FORBIDDEN, "forbidden"))
+}
+
+#[cfg(all(feature = "apikeys", feature = "session"))]
+fn validate_http_api_key_scopes(
+    scopes: &[String],
+    allowed: Option<&[String]>,
+) -> Result<(), Response> {
+    if scopes.is_empty() || scopes.iter().any(|s| s.contains('*')) {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "explicit non-wildcard scopes required",
+        ));
+    }
+    if let Some(allow_list) = allowed
+        && !scopes
+            .iter()
+            .all(|s| allow_list.iter().any(|entry| entry == s))
+    {
+        return Err(fail(StatusCode::BAD_REQUEST, "scope not allowed"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "passkey")]
+fn resolve_passkey_party(auth: &VaelAuth, request: &Request) -> Result<(String, String), Response> {
+    let Some(ref rp_id) = auth.passkey_rp_id else {
+        return Err(fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "passkeys are not configured",
+        ));
+    };
+    if let Some(ref configured_origin) = auth.passkey_origin {
+        if let Some(req_origin) = request.header(header::ORIGIN)
+            && req_origin != configured_origin
+        {
+            return Err(fail(StatusCode::FORBIDDEN, "origin"));
+        }
+        return Ok((rp_id.clone(), configured_origin.clone()));
+    }
+    let Some(req_origin) = request.header(header::ORIGIN) else {
+        return Err(fail(StatusCode::FORBIDDEN, "origin"));
+    };
+    let parsed = url::Url::parse(req_origin).map_err(|_| fail(StatusCode::FORBIDDEN, "origin"))?;
+    let Some(host) = parsed.host_str() else {
+        return Err(fail(StatusCode::FORBIDDEN, "origin"));
+    };
+    let host_matches = host.eq_ignore_ascii_case(rp_id)
+        || host
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{}", rp_id.to_ascii_lowercase()));
+    if !host_matches {
+        return Err(fail(StatusCode::FORBIDDEN, "origin"));
+    }
+    Ok((rp_id.clone(), req_origin.to_owned()))
 }
 
 #[cfg(feature = "password")]
@@ -566,7 +764,7 @@ async fn sign_up(auth: Inject<VaelAuth>, request: Request) -> Response {
         .sign_up(auth.tenant_id(), &body.email, &hash, now())
         .await
     {
-        Ok(user) => created_json(json!({
+        Ok(user) => created_json_or_ok(json!({
             "user": {
                 "id": user.id.to_string(),
                 "tenant_id": user.tenant_id.to_string(),
@@ -575,6 +773,11 @@ async fn sign_up(auth: Inject<VaelAuth>, request: Request) -> Response {
         })),
         Err(err) => auth_error(err),
     }
+}
+
+#[cfg(feature = "password")]
+fn created_json_or_ok(value: serde_json::Value) -> Response {
+    Response::from_http((StatusCode::CREATED, Json(value)).into_response())
 }
 
 #[cfg(all(feature = "password", feature = "session"))]
@@ -648,20 +851,35 @@ async fn sign_in(auth: Inject<VaelAuth>, request: Request) -> Response {
     }
 }
 
-#[cfg(feature = "session")]
+#[cfg(any(
+    all(feature = "password", feature = "session"),
+    feature = "email-signin",
+    feature = "passkey"
+))]
 async fn issue_session_response(
     auth: &VaelAuth,
     engine: &vaelx_auth::Auth<'_, SharedAuthStore>,
     token: &str,
 ) -> Response {
-    let mut response = match engine.resolve_session(token, now()).await {
-        Ok(session) => ok_json(session_json(&session)),
-        Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    let ts = now();
+    let mut response = match engine.resolve_session(token, ts).await {
+        Ok(session) => {
+            if session.tenant_id != auth.tenant_id() {
+                return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+            }
+            let max_age = (session.expires_at - ts).whole_seconds().max(0);
+            let mut resp = ok_json(session_json(&session));
+            append_cookie(
+                &mut resp,
+                &auth.format_session_cookie_with_ttl(token, max_age),
+            );
+            resp
+        }
+        Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
     };
-    append_cookie(
-        &mut response,
-        &cookie_value(auth, &auth.session_cookie, token, true),
-    );
+    if let Err(resp) = rotate_csrf_cookie(auth, &mut response) {
+        return resp;
+    }
     response
 }
 
@@ -689,6 +907,10 @@ async fn sign_out(auth: Inject<VaelAuth>, request: Request) -> Response {
         &mut response,
         &cleared_cookie(&auth, &auth.session_cookie, true),
     );
+    append_cookie(
+        &mut response,
+        &cleared_cookie(&auth, &auth.csrf_cookie, false),
+    );
     response
 }
 
@@ -700,18 +922,17 @@ async fn session(auth: Inject<VaelAuth>, request: Request) -> Response {
     };
     let had_csrf = request.cookie(&auth.csrf_cookie).is_some();
     let engine = auth.engine();
-    let mut response = match resolve_presented_session(&auth, &engine, &request).await {
+    match resolve_presented_session(&auth, &engine, &request).await {
         Ok((sess, refresh)) => {
             let mut resp = ok_json(session_json(&sess));
             if let Some(cookie) = refresh {
                 append_cookie(&mut resp, &cookie);
             }
+            ensure_csrf_cookie(had_csrf, &auth, &mut resp);
             resp
         }
         Err(resp) => resp,
-    };
-    ensure_csrf_cookie(had_csrf, &auth, &mut response);
-    response
+    }
 }
 
 #[cfg(feature = "session")]
@@ -722,15 +943,20 @@ async fn sessions(auth: Inject<VaelAuth>, request: Request) -> Response {
     };
     let had_csrf = request.cookie(&auth.csrf_cookie).is_some();
     let engine = auth.engine();
-    let mut response = match resolve_presented_session(&auth, &engine, &request).await {
-        Ok((sess, _)) => match engine.list_sessions(&sess, now()).await {
-            Ok(list) => ok_json(session_list_json(&list)),
+    match resolve_presented_session(&auth, &engine, &request).await {
+        Ok((sess, refresh)) => match engine.list_sessions(&sess, now()).await {
+            Ok(list) => {
+                let mut resp = ok_json(session_list_json(&list));
+                if let Some(cookie) = refresh {
+                    append_cookie(&mut resp, &cookie);
+                }
+                ensure_csrf_cookie(had_csrf, &auth, &mut resp);
+                resp
+            }
             Err(err) => auth_error(err),
         },
         Err(resp) => resp,
-    };
-    ensure_csrf_cookie(had_csrf, &auth, &mut response);
-    response
+    }
 }
 
 #[cfg(feature = "session")]
@@ -763,6 +989,10 @@ async fn revoke_session(auth: Inject<VaelAuth>, request: Request) -> Response {
                     &mut response,
                     &cleared_cookie(&auth, &auth.session_cookie, true),
                 );
+                append_cookie(
+                    &mut response,
+                    &cleared_cookie(&auth, &auth.csrf_cookie, false),
+                );
             }
             response
         }
@@ -772,6 +1002,10 @@ async fn revoke_session(auth: Inject<VaelAuth>, request: Request) -> Response {
 
 #[cfg(feature = "session")]
 async fn revoke_others(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -789,6 +1023,10 @@ async fn revoke_others(auth: Inject<VaelAuth>, request: Request) -> Response {
 
 #[cfg(feature = "session")]
 async fn revoke_all(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -805,6 +1043,10 @@ async fn revoke_all(auth: Inject<VaelAuth>, request: Request) -> Response {
                 &mut response,
                 &cleared_cookie(&auth, &auth.session_cookie, true),
             );
+            append_cookie(
+                &mut response,
+                &cleared_cookie(&auth, &auth.csrf_cookie, false),
+            );
             response
         }
         Err(err) => auth_error(err),
@@ -813,6 +1055,10 @@ async fn revoke_all(auth: Inject<VaelAuth>, request: Request) -> Response {
 
 #[cfg(all(feature = "password", feature = "session"))]
 async fn change_password(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -856,6 +1102,10 @@ async fn change_password(auth: Inject<VaelAuth>, request: Request) -> Response {
 
 #[cfg(feature = "session")]
 async fn change_email(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -877,6 +1127,10 @@ async fn change_email(auth: Inject<VaelAuth>, request: Request) -> Response {
 
 #[cfg(feature = "session")]
 async fn delete_user(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -892,6 +1146,10 @@ async fn delete_user(auth: Inject<VaelAuth>, request: Request) -> Response {
             append_cookie(
                 &mut response,
                 &cleared_cookie(&auth, &auth.session_cookie, true),
+            );
+            append_cookie(
+                &mut response,
+                &cleared_cookie(&auth, &auth.csrf_cookie, false),
             );
             response
         }
@@ -918,6 +1176,10 @@ fn dispatch_proof(
 }
 
 async fn email_verify_request(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -934,6 +1196,10 @@ async fn email_verify_request(auth: Inject<VaelAuth>, request: Request) -> Respo
 }
 
 async fn email_verify(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -951,6 +1217,10 @@ async fn email_verify(auth: Inject<VaelAuth>, request: Request) -> Response {
 
 #[cfg(feature = "email-signin")]
 async fn email_signin_request(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -979,6 +1249,10 @@ async fn email_signin_request(auth: Inject<VaelAuth>, request: Request) -> Respo
 
 #[cfg(feature = "email-signin")]
 async fn email_signin(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -996,6 +1270,10 @@ async fn email_signin(auth: Inject<VaelAuth>, request: Request) -> Response {
 
 #[cfg(feature = "password")]
 async fn password_reset_request(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -1013,6 +1291,10 @@ async fn password_reset_request(auth: Inject<VaelAuth>, request: Request) -> Res
 
 #[cfg(feature = "password")]
 async fn password_reset(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -1033,14 +1315,12 @@ async fn password_reset(auth: Inject<VaelAuth>, request: Request) -> Response {
     }
 }
 
+#[cfg(feature = "session")]
 async fn create_membership(auth: Inject<VaelAuth>, request: Request) -> Response {
-    let auth = match scoped_auth(&auth, &request).await {
-        Ok(a) => a,
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
     let engine = auth.engine();
     let call = call_for(&auth, &engine, &request);
     let body: MembershipBody = match json_body(request).await {
@@ -1052,8 +1332,8 @@ async fn create_membership(auth: Inject<VaelAuth>, request: Request) -> Response
         Err(resp) => return resp,
     };
     let status = match body.status.as_deref() {
-        None => MembershipStatus::Active,
-        Some(raw) => match MembershipStatus::parse(raw) {
+        None => vaelx_auth_core::MembershipStatus::Active,
+        Some(raw) => match vaelx_auth_core::MembershipStatus::parse(raw) {
             Ok(s) => s,
             Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid status"),
         },
@@ -1067,10 +1347,12 @@ async fn create_membership(auth: Inject<VaelAuth>, request: Request) -> Response
     }
 }
 
+#[cfg(feature = "session")]
 async fn issue_invitation(auth: Inject<VaelAuth>, request: Request) -> Response {
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let engine = auth.engine();
     let call = call_for(&auth, &engine, &request);
     let body: InvitationBody = match json_body(request).await {
@@ -1102,23 +1384,8 @@ async fn issue_invitation(auth: Inject<VaelAuth>, request: Request) -> Response 
     }
 }
 
+#[cfg(feature = "session")]
 async fn accept_invitation(auth: Inject<VaelAuth>, request: Request) -> Response {
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
-    let engine = auth.engine();
-    let call = call_for(&auth, &engine, &request);
-    let body: TokenBody = match json_body(request).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    match call.accept_invitation(&body.token, now()).await {
-        Ok(membership) => ok_json(membership_json(&membership)),
-        Err(err) => auth_error(err),
-    }
-}
-
-async fn create_role(auth: Inject<VaelAuth>, request: Request) -> Response {
     let auth = match scoped_auth(&auth, &request).await {
         Ok(a) => a,
         Err(resp) => return resp,
@@ -1126,6 +1393,33 @@ async fn create_role(auth: Inject<VaelAuth>, request: Request) -> Response {
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
+    let engine = auth.engine();
+    let (sess, _) = match resolve_presented_session(&auth, &engine, &request).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let call = call_for(&auth, &engine, &request);
+    let body: TokenBody = match json_body(request).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match call.accept_invitation(&body.token, now()).await {
+        Ok(membership)
+            if membership.tenant_id == auth.tenant_id() && membership.user_id == sess.user_id =>
+        {
+            ok_json(membership_json(&membership))
+        }
+        Ok(_) => fail(StatusCode::FORBIDDEN, "forbidden"),
+        Err(err) => auth_error(err),
+    }
+}
+
+#[cfg(feature = "session")]
+async fn create_role(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let body: NameBody = match json_body(request).await {
         Ok(b) => b,
         Err(resp) => return resp,
@@ -1140,14 +1434,12 @@ async fn create_role(auth: Inject<VaelAuth>, request: Request) -> Response {
     }
 }
 
+#[cfg(feature = "session")]
 async fn create_permission(auth: Inject<VaelAuth>, request: Request) -> Response {
-    let auth = match scoped_auth(&auth, &request).await {
-        Ok(a) => a,
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
     let body: NameBody = match json_body(request).await {
         Ok(b) => b,
         Err(resp) => return resp,
@@ -1162,14 +1454,12 @@ async fn create_permission(auth: Inject<VaelAuth>, request: Request) -> Response
     }
 }
 
+#[cfg(feature = "session")]
 async fn create_group(auth: Inject<VaelAuth>, request: Request) -> Response {
-    let auth = match scoped_auth(&auth, &request).await {
-        Ok(a) => a,
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
     let body: NameBody = match json_body(request).await {
         Ok(b) => b,
         Err(resp) => return resp,
@@ -1184,14 +1474,12 @@ async fn create_group(auth: Inject<VaelAuth>, request: Request) -> Response {
     }
 }
 
+#[cfg(feature = "session")]
 async fn add_group_member(auth: Inject<VaelAuth>, request: Request) -> Response {
-    let auth = match scoped_auth(&auth, &request).await {
-        Ok(a) => a,
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
     let Some(raw_group) = request.route("id") else {
         return fail(StatusCode::BAD_REQUEST, "invalid identifier");
     };
@@ -1217,14 +1505,12 @@ async fn add_group_member(auth: Inject<VaelAuth>, request: Request) -> Response 
     }
 }
 
+#[cfg(feature = "session")]
 async fn remove_group_member(auth: Inject<VaelAuth>, request: Request) -> Response {
-    let auth = match scoped_auth(&auth, &request).await {
-        Ok(a) => a,
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
     let (Some(raw_group), Some(raw_member)) = (request.route("id"), request.route("membership_id"))
     else {
         return fail(StatusCode::BAD_REQUEST, "invalid identifier");
@@ -1247,7 +1533,7 @@ async fn remove_group_member(auth: Inject<VaelAuth>, request: Request) -> Respon
     }
 }
 
-#[cfg(feature = "apikeys")]
+#[cfg(all(feature = "apikeys", feature = "session"))]
 async fn issue_api_key(auth: Inject<VaelAuth>, request: Request) -> Response {
     let auth = match scoped_auth(&auth, &request).await {
         Ok(a) => a,
@@ -1256,6 +1542,11 @@ async fn issue_api_key(auth: Inject<VaelAuth>, request: Request) -> Response {
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
+    let engine = auth.engine();
+    let (sess, _) = match resolve_presented_session(&auth, &engine, &request).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let Some(keys) = auth.api_keys_with_default() else {
         return fail(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1266,16 +1557,26 @@ async fn issue_api_key(auth: Inject<VaelAuth>, request: Request) -> Response {
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let user_id = match parse_id(&body.user_id) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    if let Some(ref raw_user_id) = body.user_id {
+        let requested_user = match parse_id(raw_user_id) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        if requested_user != sess.user_id {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
+    }
+    if let Err(resp) =
+        validate_http_api_key_scopes(&body.scopes, auth.api_key_allowed_scopes.as_deref())
+    {
+        return resp;
+    }
     let expires_at = match parse_time(&body.expires_at) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
     let user = User {
-        id: user_id,
+        id: sess.user_id,
         tenant_id: auth.tenant_id(),
         email: String::new(),
     };
@@ -1350,9 +1651,10 @@ async fn revoke_api_key(auth: Inject<VaelAuth>, request: Request) -> Response {
     }
 }
 
+#[cfg(feature = "session")]
 async fn list_roles(auth: Inject<VaelAuth>, request: Request) -> Response {
-    let auth = match scoped_auth(&auth, &request).await {
-        Ok(a) => a,
+    let (auth, _) = match require_admin_session(&auth, &request, false).await {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
     match auth.engine().list_roles(auth.tenant_id()).await {
@@ -1367,9 +1669,10 @@ async fn list_roles(auth: Inject<VaelAuth>, request: Request) -> Response {
     }
 }
 
+#[cfg(feature = "session")]
 async fn list_permissions(auth: Inject<VaelAuth>, request: Request) -> Response {
-    let auth = match scoped_auth(&auth, &request).await {
-        Ok(a) => a,
+    let (auth, _) = match require_admin_session(&auth, &request, false).await {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
     match auth.engine().list_permissions(auth.tenant_id()).await {
@@ -1384,14 +1687,12 @@ async fn list_permissions(auth: Inject<VaelAuth>, request: Request) -> Response 
     }
 }
 
+#[cfg(feature = "session")]
 async fn grant_permission_to_role(auth: Inject<VaelAuth>, request: Request) -> Response {
-    let auth = match scoped_auth(&auth, &request).await {
-        Ok(a) => a,
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
     let Some(raw_role) = request.route("id") else {
         return fail(StatusCode::BAD_REQUEST, "invalid identifier");
     };
@@ -1417,14 +1718,12 @@ async fn grant_permission_to_role(auth: Inject<VaelAuth>, request: Request) -> R
     }
 }
 
+#[cfg(feature = "session")]
 async fn revoke_permission_from_role(auth: Inject<VaelAuth>, request: Request) -> Response {
-    let auth = match scoped_auth(&auth, &request).await {
-        Ok(a) => a,
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
     let (Some(raw_role), Some(raw_perm)) = (request.route("id"), request.route("permission_id"))
     else {
         return fail(StatusCode::BAD_REQUEST, "invalid identifier");
@@ -1447,14 +1746,22 @@ async fn revoke_permission_from_role(auth: Inject<VaelAuth>, request: Request) -
     }
 }
 
+#[cfg(feature = "session")]
+async fn role_belongs_to_tenant(auth: &VaelAuth, role: Id) -> Result<bool, Response> {
+    let roles = auth
+        .engine()
+        .list_roles(auth.tenant_id())
+        .await
+        .map_err(auth_error)?;
+    Ok(roles.iter().any(|r| r.id == role))
+}
+
+#[cfg(feature = "session")]
 async fn assign_role_to_membership(auth: Inject<VaelAuth>, request: Request) -> Response {
-    let auth = match scoped_auth(&auth, &request).await {
-        Ok(a) => a,
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
     let Some(raw_membership) = request.route("id") else {
         return fail(StatusCode::BAD_REQUEST, "invalid identifier");
     };
@@ -1470,16 +1777,23 @@ async fn assign_role_to_membership(auth: Inject<VaelAuth>, request: Request) -> 
         Ok(id) => id,
         Err(resp) => return resp,
     };
+    match role_belongs_to_tenant(&auth, role).await {
+        Ok(true) => {}
+        Ok(false) => return fail(StatusCode::NOT_FOUND, "not found"),
+        Err(resp) => return resp,
+    }
     match auth.engine().assign_role(membership, role, now()).await {
         Ok(_) => no_content(),
         Err(err) => auth_error(err),
     }
 }
 
+#[cfg(feature = "session")]
 async fn revoke_role_from_membership(auth: Inject<VaelAuth>, request: Request) -> Response {
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let (Some(raw_membership), Some(raw_role)) = (request.route("id"), request.route("role_id"))
     else {
         return fail(StatusCode::BAD_REQUEST, "invalid identifier");
@@ -1492,15 +1806,21 @@ async fn revoke_role_from_membership(auth: Inject<VaelAuth>, request: Request) -
         Ok(id) => id,
         Err(resp) => return resp,
     };
+    match role_belongs_to_tenant(&auth, role).await {
+        Ok(true) => {}
+        Ok(false) => return fail(StatusCode::NOT_FOUND, "not found"),
+        Err(resp) => return resp,
+    }
     match auth.engine().revoke_role(membership, role, now()).await {
         Ok(()) => no_content(),
         Err(err) => auth_error(err),
     }
 }
 
+#[cfg(feature = "session")]
 async fn list_groups(auth: Inject<VaelAuth>, request: Request) -> Response {
-    let auth = match scoped_auth(&auth, &request).await {
-        Ok(a) => a,
+    let (auth, _) = match require_admin_session(&auth, &request, false).await {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
     match auth.engine().list_groups(auth.tenant_id()).await {
@@ -1516,7 +1836,12 @@ async fn list_groups(auth: Inject<VaelAuth>, request: Request) -> Response {
     }
 }
 
+#[cfg(feature = "session")]
 async fn list_group_members(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let (auth, _) = match require_admin_session(&auth, &request, false).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let Some(raw_group) = request.route("id") else {
         return fail(StatusCode::BAD_REQUEST, "invalid identifier");
     };
@@ -1536,10 +1861,12 @@ async fn list_group_members(auth: Inject<VaelAuth>, request: Request) -> Respons
     }
 }
 
+#[cfg(feature = "session")]
 async fn assign_role_to_group(auth: Inject<VaelAuth>, request: Request) -> Response {
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let Some(raw_group) = request.route("id") else {
         return fail(StatusCode::BAD_REQUEST, "invalid identifier");
     };
@@ -1565,10 +1892,12 @@ async fn assign_role_to_group(auth: Inject<VaelAuth>, request: Request) -> Respo
     }
 }
 
+#[cfg(feature = "session")]
 async fn remove_role_from_group(auth: Inject<VaelAuth>, request: Request) -> Response {
-    if let Err(resp) = guard(&auth, &request) {
-        return resp;
-    }
+    let (auth, _) = match require_admin_session(&auth, &request, true).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let (Some(raw_group), Some(raw_role)) = (request.route("id"), request.route("role_id")) else {
         return fail(StatusCode::BAD_REQUEST, "invalid identifier");
     };
@@ -1590,37 +1919,48 @@ async fn remove_role_from_group(auth: Inject<VaelAuth>, request: Request) -> Res
     }
 }
 
+#[cfg(any(feature = "session", feature = "apikeys"))]
 async fn effective_access(auth: Inject<VaelAuth>, request: Request) -> Response {
     let auth = match scoped_auth(&auth, &request).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
-    let mut user = None;
-    #[cfg(feature = "session")]
-    if let Some(cookie) = request.cookie(&auth.session_cookie)
-        && !cookie.is_empty()
+    let user: crate::user::VaelUser = if let Some(token) = request
+        .header("x-api-key")
+        .or_else(|| request.bearer_token())
     {
-        match auth.authenticate_session_cookie(&cookie).await {
-            Ok(Some(u)) => user = Some(u),
-            Ok(None) => {}
-            Err(err) => return auth_error(err),
+        #[cfg(feature = "apikeys")]
+        {
+            match auth.authenticate_api_key(token).await {
+                Ok(Some(u)) => u,
+                Ok(None) => return fail(StatusCode::UNAUTHORIZED, "unauthorized"),
+                Err(err) => return auth_error(err),
+            }
         }
-    }
-    #[cfg(feature = "apikeys")]
-    if user.is_none()
-        && let Some(token) = request
-            .header("x-api-key")
-            .or_else(|| request.bearer_token())
-    {
-        match auth.authenticate_api_key(token).await {
-            Ok(Some(u)) => user = Some(u),
-            Ok(None) => {}
-            Err(err) => return auth_error(err),
+        #[cfg(not(feature = "apikeys"))]
+        {
+            let _ = token;
+            return fail(StatusCode::UNAUTHORIZED, "unauthorized");
         }
-    }
-    let _ = &request;
-    let Some(user) = user else {
-        return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+    } else {
+        #[cfg(feature = "session")]
+        {
+            let Some(cookie) = request.cookie(&auth.session_cookie) else {
+                return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+            };
+            if cookie.is_empty() {
+                return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+            }
+            match auth.authenticate_session_cookie(&cookie).await {
+                Ok(Some(u)) => u,
+                Ok(None) => return fail(StatusCode::UNAUTHORIZED, "unauthorized"),
+                Err(err) => return auth_error(err),
+            }
+        }
+        #[cfg(not(feature = "session"))]
+        {
+            return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
     };
     match auth.effective_access(user.id).await {
         Ok(access) => ok_json(json!({
@@ -1663,6 +2003,10 @@ async fn list_api_keys(auth: Inject<VaelAuth>, request: Request) -> Response {
 
 #[cfg(all(feature = "apikeys", feature = "session"))]
 async fn rotate_api_key(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -1688,6 +2032,11 @@ async fn rotate_api_key(auth: Inject<VaelAuth>, request: Request) -> Response {
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    if let Err(resp) =
+        validate_http_api_key_scopes(&body.scopes, auth.api_key_allowed_scopes.as_deref())
+    {
+        return resp;
+    }
     let expires_at = match parse_time(&body.expires_at) {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -1712,6 +2061,10 @@ async fn rotate_api_key(auth: Inject<VaelAuth>, request: Request) -> Response {
 
 #[cfg(feature = "passkey")]
 async fn passkey_register_begin(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -1720,12 +2073,22 @@ async fn passkey_register_begin(auth: Inject<VaelAuth>, request: Request) -> Res
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let body: PasskeyPartyBody = match json_body(request).await {
+    let (rp_id, origin) = match resolve_passkey_party(&auth, &request) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let body: PasskeyRegisterBeginBody = match optional_json_body(request).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    if body.rp_id.is_some() || body.origin.is_some() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "client-supplied relying party is not allowed",
+        );
+    }
     match engine
-        .begin_passkey_registration(sess.user_id, &body.rp_id, &body.origin, now())
+        .begin_passkey_registration(sess.user_id, &rp_id, &origin, now())
         .await
     {
         Ok(challenge) => ok_json(challenge),
@@ -1735,6 +2098,10 @@ async fn passkey_register_begin(auth: Inject<VaelAuth>, request: Request) -> Res
 
 #[cfg(feature = "passkey")]
 async fn passkey_register_finish(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
@@ -1743,18 +2110,22 @@ async fn passkey_register_finish(auth: Inject<VaelAuth>, request: Request) -> Re
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let (rp_id, origin) = match resolve_passkey_party(&auth, &request) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
     let body: PasskeyFinishBody = match json_body(request).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    if body.rp_id.is_some() || body.origin.is_some() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "client-supplied relying party is not allowed",
+        );
+    }
     match engine
-        .finish_passkey_registration(
-            sess.user_id,
-            &body.rp_id,
-            &body.origin,
-            body.credential,
-            now(),
-        )
+        .finish_passkey_registration(sess.user_id, &rp_id, &origin, body.credential, now())
         .await
     {
         Ok(()) => no_content(),
@@ -1764,22 +2135,30 @@ async fn passkey_register_finish(auth: Inject<VaelAuth>, request: Request) -> Re
 
 #[cfg(feature = "passkey")]
 async fn passkey_login_begin(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
+    let (rp_id, origin) = match resolve_passkey_party(&auth, &request) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
     let engine = auth.engine();
     let body: PasskeyLoginBeginBody = match json_body(request).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    if body.rp_id.is_some() || body.origin.is_some() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "client-supplied relying party is not allowed",
+        );
+    }
     match engine
-        .begin_passkey_login(
-            auth.tenant_id(),
-            &body.email,
-            &body.rp_id,
-            &body.origin,
-            now(),
-        )
+        .begin_passkey_login(auth.tenant_id(), &body.email, &rp_id, &origin, now())
         .await
     {
         Ok(challenge) => ok_json(challenge),
@@ -1789,27 +2168,33 @@ async fn passkey_login_begin(auth: Inject<VaelAuth>, request: Request) -> Respon
 
 #[cfg(feature = "passkey")]
 async fn passkey_login_finish(auth: Inject<VaelAuth>, request: Request) -> Response {
+    let auth = match scoped_auth(&auth, &request).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = guard(&auth, &request) {
         return resp;
     }
+    let (rp_id, origin) = match resolve_passkey_party(&auth, &request) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
     let engine = auth.engine();
     let body: PasskeyFinishBody = match json_body(request).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    if body.rp_id.is_some() || body.origin.is_some() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "client-supplied relying party is not allowed",
+        );
+    }
     match engine
-        .finish_passkey_login(&body.rp_id, &body.origin, body.credential, now())
+        .finish_passkey_login(&rp_id, &origin, body.credential, now())
         .await
     {
-        Ok(issued) => {
-            let token = issued.token().expose().to_owned();
-            let mut resp = match engine.resolve_session(&token, now()).await {
-                Ok(session) => ok_json(session_json(&session)),
-                Err(err) => return auth_error(err),
-            };
-            append_cookie(&mut resp, &auth.format_session_cookie(&token));
-            resp
-        }
+        Ok(issued) => issue_session_response(&auth, &engine, issued.token().expose()).await,
         Err(err) => auth_error(err),
     }
 }

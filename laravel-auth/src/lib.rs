@@ -11,6 +11,7 @@
 //! ```no_run
 //! use laravel::Application;
 //! use laravel::auth::{Authenticate, Authenticated};
+//! use laravel::config::Env;
 //! use vaelx_laravel_dbapi::{DbapiConfig, DbapiExt};
 //! use vaelx_laravel_auth::{VaelAuthConfig, VaelAuthExt, VaelGuard, VaelUser};
 //!
@@ -20,7 +21,7 @@
 //!
 //! let key = [0x42_u8; 32];
 //! let app = Application::configure()
-//!     .with_dbapi(DbapiConfig::sqlite_memory())
+//!     .with_dbapi(DbapiConfig::from_env(&Env::default()))
 //!     .with_vael_auth(
 //!         VaelAuthConfig::from_dbapi("acme", key)
 //!             .cookie_secure(false)
@@ -54,8 +55,10 @@ pub use models::{
     VaelApiKeyModel, VaelGroupModel, VaelRoleModel, VaelTenantModel, VaelUserModel, id_query_value,
 };
 pub use provider::{VaelAuthExt, VaelAuthServiceProvider};
-pub use routes::register_routes;
-pub use service::{SharedAuthStore, VaelAuth, auth_migration_modules};
+pub use routes::{register_admin_routes, register_routes};
+pub use service::{
+    SharedAuthStore, VaelAuth, auth_migration_modules, auth_migration_modules_for_dialect,
+};
 pub use user::{AuthMethod, VaelUser};
 pub use vaelx_auth::{Policy, Secret};
 pub use vaelx_auth_core::{

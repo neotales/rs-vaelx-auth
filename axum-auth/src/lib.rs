@@ -10,7 +10,7 @@ mod routes;
 mod store;
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     fmt,
     sync::Arc,
 };
@@ -41,29 +41,63 @@ pub use routes::axum_auth_router;
 pub use store::SharedAuthStore;
 
 const DEFAULT_SESSION_COOKIE: &str = "neotales.session";
+const DEFAULT_CSRF_COOKIE: &str = "neotales.csrf";
+const DEFAULT_CSRF_HEADER: &str = "x-csrf-token";
+const MAX_ENSURED_TENANTS: usize = 1024;
 const TENANT_NAMESPACE: Id = Id::from_bytes([
     0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
 ]);
 
+/// CSRF verification policy applied to browser cookie-authenticated mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CsrfPolicy {
+    /// Enforce `Origin` / `Sec-Fetch-Site` plus double-submit CSRF cookie and header.
+    #[default]
+    DoubleSubmit,
+    /// Disable double-submit CSRF token validation (still enforces `Origin` / `Sec-Fetch-Site`).
+    Disabled,
+}
+
+#[derive(Debug, Default)]
+struct BoundedTenantCache {
+    set: HashSet<Id>,
+    order: VecDeque<Id>,
+}
+
+impl BoundedTenantCache {
+    fn with_initial(tenant_id: Id) -> Self {
+        let mut cache = Self::default();
+        cache.insert(tenant_id);
+        cache
+    }
+
+    fn contains(&self, id: &Id) -> bool {
+        self.set.contains(id)
+    }
+
+    fn insert(&mut self, id: Id) {
+        if self.set.contains(&id) {
+            return;
+        }
+        if self.set.len() >= MAX_ENSURED_TENANTS
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.set.remove(&evicted);
+        }
+        self.set.insert(id);
+        self.order.push_back(id);
+    }
+}
+
 /// Rules for resolving the active tenant per incoming HTTP request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TenantResolutionConfig {
     /// Optional header carrying a tenant slug (e.g., `x-vael-tenant`).
     pub header_name: Option<String>,
     /// Mapping from lowercase HTTP `Host` to tenant slug.
     pub host_map: BTreeMap<String, String>,
-    /// Auto-create tenant row in storage when a resolved slug is seen for the first time.
+    /// Auto-create tenant row in storage when a resolved slug is seen for the first time (default `false`).
     pub auto_create: bool,
-}
-
-impl Default for TenantResolutionConfig {
-    fn default() -> Self {
-        Self {
-            header_name: None,
-            host_map: BTreeMap::new(),
-            auto_create: true,
-        }
-    }
 }
 
 /// Clonable Vael Auth handle for Axum extractors, middleware layers, and routers.
@@ -76,15 +110,21 @@ pub struct AxumAuth {
     #[cfg(feature = "session")]
     session_cache: Arc<SessionCache>,
     session_cookie: String,
+    csrf_cookie: String,
+    csrf_header: String,
     pub(crate) cookie_secure: bool,
+    pub(crate) origins: Option<Vec<String>>,
+    pub(crate) csrf: CsrfPolicy,
     auditing: bool,
     audit_hook: Option<Arc<dyn AuditHook>>,
     audit_hook_mode: AuditHookMode,
     audit_node: Option<String>,
     api_key_prefix: Option<String>,
+    api_key_allowed_scopes: Option<Vec<String>>,
     tenant_resolution: TenantResolutionConfig,
-    ensured_tenants: Arc<RwLock<HashSet<Id>>>,
+    ensured_tenants: Arc<RwLock<BoundedTenantCache>>,
     trust_proxy: bool,
+    trusted_proxy_hops: usize,
 }
 
 impl fmt::Debug for AxumAuth {
@@ -92,11 +132,14 @@ impl fmt::Debug for AxumAuth {
         f.debug_struct("AxumAuth")
             .field("tenant_id", &self.tenant_id)
             .field("session_cookie", &self.session_cookie)
+            .field("csrf_cookie", &self.csrf_cookie)
+            .field("csrf", &self.csrf)
             .field("auditing", &self.auditing)
             .field("has_audit_hook", &self.audit_hook.is_some())
             .field("audit_hook_mode", &self.audit_hook_mode)
             .field("audit_node", &self.audit_node)
             .field("api_key_prefix", &self.api_key_prefix)
+            .field("trusted_proxy_hops", &self.trusted_proxy_hops)
             .finish_non_exhaustive()
     }
 }
@@ -105,8 +148,7 @@ impl AxumAuth {
     /// Creates a new [`AxumAuth`] handle wrapping `store` for `tenant_id`.
     #[must_use]
     pub fn new(store: Arc<dyn AuthStore>, tenant_id: Id, digest_key: [u8; 32]) -> Self {
-        let mut ensured = HashSet::new();
-        ensured.insert(tenant_id);
+        let ensured = BoundedTenantCache::with_initial(tenant_id);
         let policy = Policy::default();
         Self {
             store: SharedAuthStore(store),
@@ -116,15 +158,21 @@ impl AxumAuth {
             #[cfg(feature = "session")]
             session_cache: Arc::new(SessionCache::new(std::time::Duration::from_secs(5))),
             session_cookie: DEFAULT_SESSION_COOKIE.to_owned(),
+            csrf_cookie: DEFAULT_CSRF_COOKIE.to_owned(),
+            csrf_header: DEFAULT_CSRF_HEADER.to_owned(),
             cookie_secure: true,
+            origins: None,
+            csrf: CsrfPolicy::DoubleSubmit,
             auditing: false,
             audit_hook: None,
             audit_hook_mode: AuditHookMode::BestEffort,
             audit_node: None,
             api_key_prefix: None,
+            api_key_allowed_scopes: None,
             tenant_resolution: TenantResolutionConfig::default(),
             ensured_tenants: Arc::new(RwLock::new(ensured)),
             trust_proxy: false,
+            trusted_proxy_hops: 0,
         }
     }
 
@@ -145,6 +193,38 @@ impl AxumAuth {
     #[must_use]
     pub fn session_cookie(mut self, name: impl Into<String>) -> Self {
         self.session_cookie = name.into();
+        self
+    }
+
+    /// Overrides the double-submit CSRF cookie name (default `neotales.csrf`).
+    #[must_use]
+    pub fn csrf_cookie(mut self, name: impl Into<String>) -> Self {
+        self.csrf_cookie = name.into();
+        self
+    }
+
+    /// Overrides the double-submit CSRF header name (default `x-csrf-token`).
+    #[must_use]
+    pub fn csrf_header(mut self, name: impl Into<String>) -> Self {
+        self.csrf_header = name.into().to_ascii_lowercase();
+        self
+    }
+
+    /// Sets the exact `Origin` values accepted on browser mutations.
+    #[must_use]
+    pub fn allowed_origins<I, S>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.origins = Some(origins.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Sets the CSRF mode applied to cookie-authenticated mutations (default [`CsrfPolicy::DoubleSubmit`]).
+    #[must_use]
+    pub const fn csrf(mut self, mode: CsrfPolicy) -> Self {
+        self.csrf = mode;
         self
     }
 
@@ -193,10 +273,46 @@ impl AxumAuth {
         self
     }
 
-    /// Enables proxy header trust (`X-Forwarded-Host`) for tenant host resolution.
+    /// Restricts newly minted API key scopes to an explicit allow-list (wildcards like `"*"` are
+    /// always rejected).
+    #[must_use]
+    pub fn api_key_allowed_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.api_key_allowed_scopes = Some(
+            scopes
+                .into_iter()
+                .map(Into::into)
+                .filter(|s| !s.is_empty() && !s.contains('*'))
+                .collect(),
+        );
+        self
+    }
+
+    /// Enables proxy header trust (`X-Forwarded-Host` and rightmost `X-Forwarded-For` hop).
+    ///
+    /// Sets `trusted_proxy_hops` to `1` when `trust` is `true` and `0` when `false`.
     #[must_use]
     pub const fn trust_proxy(mut self, trust: bool) -> Self {
         self.trust_proxy = trust;
+        if trust {
+            if self.trusted_proxy_hops == 0 {
+                self.trusted_proxy_hops = 1;
+            }
+        } else {
+            self.trusted_proxy_hops = 0;
+        }
+        self
+    }
+
+    /// Configures the number of trusted reverse proxies in front of this server for right-to-left
+    /// `X-Forwarded-For` client IP resolution (default `0`, disabling proxy header trust).
+    #[must_use]
+    pub const fn trusted_proxy_hops(mut self, hops: usize) -> Self {
+        self.trusted_proxy_hops = hops;
+        self.trust_proxy = hops > 0;
         self
     }
 
@@ -239,6 +355,30 @@ impl AxumAuth {
         &self.session_cookie
     }
 
+    /// Returns the configured CSRF double-submit cookie name.
+    #[must_use]
+    pub fn csrf_cookie_name(&self) -> &str {
+        &self.csrf_cookie
+    }
+
+    /// Returns the configured CSRF double-submit header name.
+    #[must_use]
+    pub fn csrf_header_name(&self) -> &str {
+        &self.csrf_header
+    }
+
+    /// Returns the configured trusted reverse-proxy hop count for `X-Forwarded-For` parsing.
+    #[must_use]
+    pub const fn trusted_proxy_hop_count(&self) -> usize {
+        self.trusted_proxy_hops
+    }
+
+    /// Returns the configured API key scope allow-list, if any.
+    #[must_use]
+    pub fn allowed_api_key_scopes(&self) -> Option<&[String]> {
+        self.api_key_allowed_scopes.as_deref()
+    }
+
     /// Returns the configured [`Auth`] workflow handle.
     #[must_use]
     pub fn engine(&self) -> Auth<'_, SharedAuthStore> {
@@ -274,6 +414,9 @@ impl AxumAuth {
                 }
                 if let Some(ref node) = self.audit_node {
                     configured = configured.audit_node(node);
+                }
+                if let Some(ref allowed) = self.api_key_allowed_scopes {
+                    configured = configured.allowed_scopes(allowed.clone());
                 }
                 configured
             })
@@ -332,7 +475,7 @@ impl AxumAuth {
             headers
                 .get("x-forwarded-host")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
+                .and_then(|s| s.split(',').next_back())
                 .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
         } else {
             headers.get(header::HOST).and_then(|v| v.to_str().ok())
@@ -409,23 +552,31 @@ impl AxumAuth {
         }
     }
 
-    /// Authenticates incoming request headers (session cookie first, then API key).
+    /// Authenticates incoming request headers (explicit `X-Api-Key` / `Authorization: Bearer`
+    /// headers first, never falling back to a session cookie if an invalid API key is presented;
+    /// otherwise checks the session cookie).
     ///
     /// # Errors
     /// Returns [`AuthError`] on unexpected store failures.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn authenticate_headers(
         &self,
         headers: &HeaderMap,
     ) -> Result<Option<AuthenticatedUser>, AuthError> {
+        if let Some(raw_key) = extract_api_key(headers) {
+            #[cfg(feature = "apikeys")]
+            {
+                return self.authenticate_api_key(raw_key).await;
+            }
+            #[cfg(not(feature = "apikeys"))]
+            {
+                let _ = raw_key;
+                return Ok(None);
+            }
+        }
         #[cfg(feature = "session")]
         if let Some(cookie) = extract_cookie(headers, &self.session_cookie)
             && let Some(user) = self.authenticate_session_cookie(cookie).await?
-        {
-            return Ok(Some(user));
-        }
-        #[cfg(feature = "apikeys")]
-        if let Some(raw_key) = extract_api_key(headers)
-            && let Some(user) = self.authenticate_api_key(raw_key).await?
         {
             return Ok(Some(user));
         }
@@ -521,7 +672,7 @@ impl AxumAuth {
         RequireAuthLayer::group(self.clone(), group)
     }
 
-    /// Returns a Tower layer requiring the presented credential (or wildcard `*`) to hold `scope`.
+    /// Returns a Tower layer requiring the presented API key credential to hold `scope`.
     #[must_use]
     pub fn require_scope(&self, scope: impl Into<String>) -> RequireAuthLayer {
         RequireAuthLayer::scope(self.clone(), scope)
@@ -557,10 +708,10 @@ pub struct AuthenticatedUser {
 }
 
 impl AuthenticatedUser {
-    /// Returns `true` when the credential includes `scope` or wildcard `*`.
+    /// Returns `true` when the credential explicitly includes `scope`.
     #[must_use]
     pub fn has_scope(&self, scope: &str) -> bool {
-        self.scopes.iter().any(|s| s == scope || s == "*")
+        self.scopes.iter().any(|s| s == scope)
     }
 }
 
@@ -643,8 +794,7 @@ pub(crate) fn extract_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> O
     None
 }
 
-#[cfg(feature = "apikeys")]
-fn extract_api_key(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_api_key(headers: &HeaderMap) -> Option<&str> {
     if let Some(raw) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {

@@ -1,5 +1,6 @@
 //! Vael Auth service registered as a singleton in Laravel's container.
 
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -23,7 +24,41 @@ use zeroize::Zeroizing;
 
 use crate::config::{ProofCallback, StoreSource, TenantResolutionConfig, VaelAuthConfig};
 use crate::guards::VaelGuard;
+#[cfg(any(feature = "session", feature = "apikeys"))]
 use crate::user::{AuthMethod, VaelUser};
+
+const MAX_ENSURED_TENANTS: usize = 1024;
+
+#[derive(Debug, Default)]
+struct BoundedTenantCache {
+    set: HashSet<Id>,
+    order: VecDeque<Id>,
+}
+
+impl BoundedTenantCache {
+    fn with_initial(tenant_id: Id) -> Self {
+        let mut cache = Self::default();
+        cache.insert(tenant_id);
+        cache
+    }
+
+    fn contains(&self, id: &Id) -> bool {
+        self.set.contains(id)
+    }
+
+    fn insert(&mut self, id: Id) {
+        if self.set.contains(&id) {
+            return;
+        }
+        if self.set.len() >= MAX_ENSURED_TENANTS
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.set.remove(&evicted);
+        }
+        self.set.insert(id);
+        self.order.push_back(id);
+    }
+}
 
 const TENANT_NAMESPACE: Id = Id::from_bytes([
     0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
@@ -646,8 +681,138 @@ impl AuthStore for SharedAuthStore {
     }
 }
 
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mssql"
+))]
+fn build_single_dialect_module(
+    name: &str,
+    depends_on: &[&str],
+    enabled: bool,
+    fingerprint: &str,
+    objects: impl IntoIterator<Item = String>,
+    dialect: neotales_dbapi::Dialect,
+    col: neotales_migration::Migrations,
+) -> Result<MigrationModule, MigrationRegistryError> {
+    let mut module = MigrationModule::new(name, fingerprint)?
+        .enabled(enabled)
+        .managed_objects(objects)
+        .dialect(dialect, col);
+    for dep in depends_on {
+        module = module.depends_on(*dep);
+    }
+    Ok(module)
+}
+
+/// Converts conditional Vael Auth [`AuthModules`] into dialect-specific [`MigrationModule`]
+/// entries matching that driver's standalone `schema::module_specs` fingerprint, managed objects,
+/// and ordered migrations (`v1`, plus `v2` where defined).
+///
+/// # Errors
+/// Returns [`MigrationRegistryError`] if `modules` fails validation, the requested `dialect`
+/// feature is disabled or unsupported, or module definitions fail validation.
+pub fn auth_migration_modules_for_dialect(
+    dialect: neotales_dbapi::Dialect,
+    modules: AuthModules,
+) -> Result<Vec<MigrationModule>, MigrationRegistryError> {
+    modules
+        .validate()
+        .map_err(|_| MigrationRegistryError::InvalidModule("auth_groups".to_owned()))?;
+
+    let mut entries: Vec<MigrationModule> = Vec::new();
+    match dialect {
+        #[cfg(feature = "sqlite")]
+        neotales_dbapi::Dialect::Sqlite => {
+            for spec in vaelx_auth_store_sqlite::schema::module_specs(modules) {
+                let col = spec
+                    .migrations()
+                    .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
+                entries.push(build_single_dialect_module(
+                    spec.name,
+                    spec.depends_on,
+                    spec.enabled,
+                    spec.fingerprint,
+                    spec.managed_objects.iter().map(|s| (*s).to_owned()),
+                    neotales_dbapi::Dialect::Sqlite,
+                    col,
+                )?);
+            }
+            Ok(entries)
+        }
+        #[cfg(feature = "postgres")]
+        neotales_dbapi::Dialect::Postgres => {
+            for spec in vaelx_auth_store_postgres::schema::module_specs(modules) {
+                let col = spec
+                    .migrations()
+                    .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
+                entries.push(build_single_dialect_module(
+                    spec.name,
+                    spec.depends_on,
+                    spec.enabled,
+                    spec.fingerprint,
+                    spec.managed_objects
+                        .iter()
+                        .map(|(schema, tbl)| format!("{schema}.{tbl}")),
+                    neotales_dbapi::Dialect::Postgres,
+                    col,
+                )?);
+            }
+            Ok(entries)
+        }
+        #[cfg(feature = "mysql")]
+        neotales_dbapi::Dialect::MySql => {
+            for spec in vaelx_auth_store_mysql::schema::module_specs(modules) {
+                let col = spec
+                    .migrations()
+                    .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
+                entries.push(build_single_dialect_module(
+                    spec.name,
+                    spec.depends_on,
+                    spec.enabled,
+                    spec.fingerprint,
+                    spec.managed_objects.iter().map(|s| (*s).to_owned()),
+                    neotales_dbapi::Dialect::MySql,
+                    col,
+                )?);
+            }
+            Ok(entries)
+        }
+        #[cfg(feature = "mssql")]
+        neotales_dbapi::Dialect::Mssql => {
+            for spec in vaelx_auth_store_mssql::schema::module_specs(modules) {
+                let col = spec
+                    .migrations()
+                    .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
+                entries.push(build_single_dialect_module(
+                    spec.name,
+                    spec.depends_on,
+                    spec.enabled,
+                    spec.fingerprint,
+                    spec.managed_objects
+                        .iter()
+                        .map(|(schema, tbl)| format!("{schema}.{tbl}")),
+                    neotales_dbapi::Dialect::Mssql,
+                    col,
+                )?);
+            }
+            Ok(entries)
+        }
+        other => {
+            let _ = &mut entries;
+            Err(MigrationRegistryError::UnsupportedDialect(other))
+        }
+    }
+}
+
 /// Converts conditional Vael Auth [`AuthModules`] into [`MigrationModule`] entries compatible
 /// with [`vaelx_laravel_dbapi::MigrationRegistry`].
+///
+/// When only a single store backend feature is enabled, entries carry that dialect's exact
+/// standalone fingerprint and managed object list. When multiple backend features are compiled
+/// simultaneously, prefer [`auth_migration_modules_for_dialect`] so non-SQLite databases preserve
+/// their dialect-specific fingerprints and object lists.
 ///
 /// # Errors
 /// Returns [`MigrationRegistryError`] if module definitions fail validation.
@@ -659,68 +824,167 @@ pub fn auth_migration_modules(
         .validate()
         .map_err(|_| MigrationRegistryError::InvalidModule("auth_groups".to_owned()))?;
 
-    let mut entries: Vec<MigrationModule> = Vec::new();
-    let attach = |entries: &mut Vec<MigrationModule>,
-                  name: &str,
-                  depends_on: &[&str],
-                  enabled: bool,
-                  fingerprint: &str,
-                  objects: Vec<&str>,
-                  dialect: neotales_dbapi::Dialect,
-                  col: neotales_migration::Migrations|
-     -> Result<(), MigrationRegistryError> {
-        if let Some(existing) = entries.iter_mut().find(|m| m.name() == name) {
-            let updated = std::mem::replace(existing, MigrationModule::new(name, fingerprint)?)
-                .dialect(dialect, col);
-            *existing = updated;
-        } else {
-            let mut module = MigrationModule::new(name, fingerprint)?
-                .enabled(enabled)
-                .managed_objects(objects)
-                .dialect(dialect, col);
-            for dep in depends_on {
-                module = module.depends_on(*dep);
+    #[cfg(not(any(
+        feature = "sqlite",
+        feature = "postgres",
+        feature = "mysql",
+        feature = "mssql"
+    )))]
+    {
+        Ok(Vec::new())
+    }
+
+    #[cfg(all(
+        feature = "sqlite",
+        not(any(feature = "postgres", feature = "mysql", feature = "mssql"))
+    ))]
+    {
+        auth_migration_modules_for_dialect(neotales_dbapi::Dialect::Sqlite, modules)
+    }
+
+    #[cfg(all(
+        feature = "postgres",
+        not(any(feature = "sqlite", feature = "mysql", feature = "mssql"))
+    ))]
+    {
+        auth_migration_modules_for_dialect(neotales_dbapi::Dialect::Postgres, modules)
+    }
+
+    #[cfg(all(
+        feature = "mysql",
+        not(any(feature = "sqlite", feature = "postgres", feature = "mssql"))
+    ))]
+    {
+        auth_migration_modules_for_dialect(neotales_dbapi::Dialect::MySql, modules)
+    }
+
+    #[cfg(all(
+        feature = "mssql",
+        not(any(feature = "sqlite", feature = "postgres", feature = "mysql"))
+    ))]
+    {
+        auth_migration_modules_for_dialect(neotales_dbapi::Dialect::Mssql, modules)
+    }
+
+    #[cfg(any(
+        all(feature = "sqlite", feature = "postgres"),
+        all(feature = "sqlite", feature = "mysql"),
+        all(feature = "sqlite", feature = "mssql"),
+        all(feature = "postgres", feature = "mysql"),
+        all(feature = "postgres", feature = "mssql"),
+        all(feature = "mysql", feature = "mssql")
+    ))]
+    {
+        let mut entries: Vec<MigrationModule> = Vec::new();
+        let attach = |entries: &mut Vec<MigrationModule>,
+                      name: &str,
+                      depends_on: &[&str],
+                      enabled: bool,
+                      fingerprint: &str,
+                      objects: Vec<String>,
+                      dialect: neotales_dbapi::Dialect,
+                      col: neotales_migration::Migrations|
+         -> Result<(), MigrationRegistryError> {
+            if let Some(existing) = entries.iter_mut().find(|m| m.name() == name) {
+                let updated = std::mem::replace(existing, MigrationModule::new(name, fingerprint)?)
+                    .dialect(dialect, col);
+                *existing = updated;
+            } else {
+                entries.push(build_single_dialect_module(
+                    name,
+                    depends_on,
+                    enabled,
+                    fingerprint,
+                    objects,
+                    dialect,
+                    col,
+                )?);
             }
-            entries.push(module);
+            Ok(())
+        };
+
+        #[cfg(feature = "sqlite")]
+        for spec in vaelx_auth_store_sqlite::schema::module_specs(modules) {
+            let col = spec
+                .migrations()
+                .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
+            attach(
+                &mut entries,
+                spec.name,
+                spec.depends_on,
+                spec.enabled,
+                spec.fingerprint,
+                spec.managed_objects
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                neotales_dbapi::Dialect::Sqlite,
+                col,
+            )?;
         }
-        Ok(())
-    };
 
-    #[cfg(feature = "sqlite")]
-    for spec in vaelx_auth_store_sqlite::schema::module_specs(modules) {
-        let col = spec
-            .migrations()
-            .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
-        attach(
-            &mut entries,
-            spec.name,
-            spec.depends_on,
-            spec.enabled,
-            spec.fingerprint,
-            spec.managed_objects.to_vec(),
-            neotales_dbapi::Dialect::Sqlite,
-            col,
-        )?;
+        #[cfg(feature = "postgres")]
+        for spec in vaelx_auth_store_postgres::schema::module_specs(modules) {
+            let col = spec
+                .migrations()
+                .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
+            attach(
+                &mut entries,
+                spec.name,
+                spec.depends_on,
+                spec.enabled,
+                spec.fingerprint,
+                spec.managed_objects
+                    .iter()
+                    .map(|(schema, tbl)| format!("{schema}.{tbl}"))
+                    .collect(),
+                neotales_dbapi::Dialect::Postgres,
+                col,
+            )?;
+        }
+
+        #[cfg(feature = "mysql")]
+        for spec in vaelx_auth_store_mysql::schema::module_specs(modules) {
+            let col = spec
+                .migrations()
+                .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
+            attach(
+                &mut entries,
+                spec.name,
+                spec.depends_on,
+                spec.enabled,
+                spec.fingerprint,
+                spec.managed_objects
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                neotales_dbapi::Dialect::MySql,
+                col,
+            )?;
+        }
+
+        #[cfg(feature = "mssql")]
+        for spec in vaelx_auth_store_mssql::schema::module_specs(modules) {
+            let col = spec
+                .migrations()
+                .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
+            attach(
+                &mut entries,
+                spec.name,
+                spec.depends_on,
+                spec.enabled,
+                spec.fingerprint,
+                spec.managed_objects
+                    .iter()
+                    .map(|(schema, tbl)| format!("{schema}.{tbl}"))
+                    .collect(),
+                neotales_dbapi::Dialect::Mssql,
+                col,
+            )?;
+        }
+
+        Ok(entries)
     }
-
-    #[cfg(feature = "postgres")]
-    for spec in vaelx_auth_store_postgres::schema::module_specs(modules) {
-        let col = spec
-            .migrations()
-            .map_err(|_| MigrationRegistryError::InvalidModule(spec.name.to_owned()))?;
-        attach(
-            &mut entries,
-            spec.name,
-            spec.depends_on,
-            spec.enabled,
-            spec.fingerprint,
-            spec.managed_objects.iter().map(|(_, tbl)| *tbl).collect(),
-            neotales_dbapi::Dialect::Postgres,
-            col,
-        )?;
-    }
-
-    Ok(entries)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -962,7 +1226,7 @@ pub struct VaelAuth {
     #[cfg(feature = "session")]
     session_cache: Arc<SessionCache>,
     tenant_resolution: TenantResolutionConfig,
-    ensured_tenants: Arc<tokio::sync::RwLock<std::collections::HashSet<Id>>>,
+    ensured_tenants: Arc<tokio::sync::RwLock<BoundedTenantCache>>,
     pub(crate) session_cookie: String,
     pub(crate) csrf_cookie: String,
     pub(crate) csrf_header: String,
@@ -976,9 +1240,14 @@ pub struct VaelAuth {
     pub(crate) audit_node: Option<String>,
     pub(crate) roles: bool,
     pub(crate) groups: bool,
+    pub(crate) admin_roles: Vec<String>,
     pub(crate) api_key_prefix: Option<String>,
+    pub(crate) api_key_allowed_scopes: Option<Vec<String>>,
+    pub(crate) passkey_rp_id: Option<String>,
+    pub(crate) passkey_origin: Option<String>,
     pub(crate) on_proof: Option<ProofCallback>,
     pub(crate) trust_proxy: bool,
+    pub(crate) trusted_proxy_hops: usize,
 }
 
 impl fmt::Debug for VaelAuth {
@@ -1041,8 +1310,7 @@ impl VaelAuth {
 
         #[cfg(feature = "session")]
         let session_cache = Arc::new(SessionCache::new(config.session_cache_ttl));
-        let mut initial_ensured = std::collections::HashSet::new();
-        initial_ensured.insert(tenant_id);
+        let initial_ensured = BoundedTenantCache::with_initial(tenant_id);
 
         Ok(Self {
             store: SharedAuthStore(store),
@@ -1066,9 +1334,14 @@ impl VaelAuth {
             audit_node: config.audit_node.clone(),
             roles: config.roles,
             groups: config.groups.unwrap_or(config.roles),
+            admin_roles: config.admin_roles.clone(),
             api_key_prefix: config.api_key_prefix.clone(),
+            api_key_allowed_scopes: config.api_key_allowed_scopes.clone(),
+            passkey_rp_id: config.passkey_rp_id.clone(),
+            passkey_origin: config.passkey_origin.clone(),
             on_proof: config.on_proof.clone(),
             trust_proxy: config.trust_proxy,
+            trusted_proxy_hops: config.trusted_proxy_hops,
         })
     }
 
@@ -1153,7 +1426,7 @@ impl VaelAuth {
             headers
                 .get("x-forwarded-host")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
+                .and_then(|s| s.split(',').next_back())
                 .or_else(|| {
                     headers
                         .get(laravel::axum::http::header::HOST)
@@ -1226,6 +1499,36 @@ impl VaelAuth {
         self.cookie_domain.as_deref()
     }
 
+    /// Returns the configured tenant admin role names.
+    #[must_use]
+    pub fn admin_roles(&self) -> &[String] {
+        &self.admin_roles
+    }
+
+    /// Returns the configured API key scope allow-list, if any.
+    #[must_use]
+    pub fn allowed_api_key_scopes(&self) -> Option<&[String]> {
+        self.api_key_allowed_scopes.as_deref()
+    }
+
+    /// Returns the configured server-side `WebAuthn` relying party ID, if any.
+    #[must_use]
+    pub fn passkey_rp_id(&self) -> Option<&str> {
+        self.passkey_rp_id.as_deref()
+    }
+
+    /// Returns the configured server-side `WebAuthn` origin, if any.
+    #[must_use]
+    pub fn passkey_origin(&self) -> Option<&str> {
+        self.passkey_origin.as_deref()
+    }
+
+    /// Returns the configured trusted reverse-proxy hop count for `X-Forwarded-For` parsing.
+    #[must_use]
+    pub const fn trusted_proxy_hop_count(&self) -> usize {
+        self.trusted_proxy_hops
+    }
+
     /// Returns the active [`Policy`] governing session TTL, sliding expiry, and lockouts.
     #[must_use]
     pub const fn policy(&self) -> Policy {
@@ -1238,12 +1541,20 @@ impl VaelAuth {
         &self.digest_key
     }
 
-    /// Formats a `Set-Cookie` header value with the configured `Secure`, `HttpOnly`, and `Domain` flags.
+    /// Formats a `Set-Cookie` header value with the configured `Secure`, `HttpOnly`, `Domain`,
+    /// and optional `Max-Age` flags.
     #[must_use]
-    pub fn format_cookie(&self, name: &str, value: &str, http_only: bool, clear: bool) -> String {
+    pub fn format_cookie_with_max_age(
+        &self,
+        name: &str,
+        value: &str,
+        http_only: bool,
+        max_age_secs: Option<i64>,
+    ) -> String {
         let mut text = format!("{name}={value}; Path=/; SameSite=Lax");
-        if clear {
-            text.push_str("; Max-Age=0");
+        if let Some(secs) = max_age_secs {
+            use std::fmt::Write as _;
+            let _ = write!(text, "; Max-Age={}", secs.max(0));
         }
         if let Some(domain) = &self.cookie_domain {
             text.push_str("; Domain=");
@@ -1258,16 +1569,34 @@ impl VaelAuth {
         text
     }
 
-    /// Formats the `Set-Cookie` header value for a session cookie.
+    /// Formats a `Set-Cookie` header value with the configured `Secure`, `HttpOnly`, and `Domain` flags.
+    #[must_use]
+    pub fn format_cookie(&self, name: &str, value: &str, http_only: bool, clear: bool) -> String {
+        self.format_cookie_with_max_age(name, value, http_only, clear.then_some(0))
+    }
+
+    /// Formats the `Set-Cookie` header value for a session cookie using the configured session TTL.
     #[must_use]
     pub fn format_session_cookie(&self, raw_token: &str) -> String {
-        self.format_cookie(&self.session_cookie, raw_token, true, false)
+        let max_age = self.policy.session_ttl.whole_seconds().max(0);
+        self.format_session_cookie_with_ttl(raw_token, max_age)
+    }
+
+    /// Formats the `Set-Cookie` header value for a session cookie with an explicit `Max-Age`.
+    #[must_use]
+    pub fn format_session_cookie_with_ttl(&self, raw_token: &str, max_age_secs: i64) -> String {
+        self.format_cookie_with_max_age(
+            &self.session_cookie,
+            raw_token,
+            true,
+            Some(max_age_secs.max(0)),
+        )
     }
 
     /// Formats a `Max-Age=0` `Set-Cookie` header clearing the session cookie.
     #[must_use]
     pub fn format_cleared_session_cookie(&self) -> String {
-        self.format_cookie(&self.session_cookie, "", true, true)
+        self.format_cookie_with_max_age(&self.session_cookie, "", true, Some(0))
     }
 
     /// Issues a session directly for `user_id` after trusted external authentication (SSO).
@@ -1320,6 +1649,9 @@ impl VaelAuth {
                 }
                 if let Some(ref node) = self.audit_node {
                     configured = configured.audit_node(node);
+                }
+                if let Some(ref allowed) = self.api_key_allowed_scopes {
+                    configured = configured.allowed_scopes(allowed.clone());
                 }
                 configured
             })

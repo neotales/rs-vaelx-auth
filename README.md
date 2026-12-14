@@ -1,46 +1,59 @@
+<div align="center">
+
+<picture>
+  <img src="https://github.com/neotales/brand/raw/main/assets/logo.png" alt="Neotales" width="160">
+</picture>
+
 # rs-vaelx-auth
 
-Embeddable multi-tenant Rust authentication engine, database stores, OIDC/JWT crates, and Axum/Laravel integrations.
+**Zero-unsafe, multi-tenant authentication, RBAC, OIDC, and storage adapters for Rust 1.100+.**
 
-[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-vaelx-auth)
+[![CI](https://github.com/neotales/rs-vaelx-auth/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-vaelx-auth/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://www.rust-lang.org)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/neotales/rs-vaelx-auth/blob/dev/LICENSE.md)
+
+</div>
+
+`rs-vaelx-auth` is a modular authentication workspace built on `neotales-dbapi` with `#![forbid(unsafe_code)]`, keyed BLAKE3 token digests, Argon2id password hashing (with legacy bcrypt auto-upgrade), multi-tenant RBAC, transactional audit trails, and optional HTTP framework integrations.
+
+## ✨ Crates
+
+| Crate | Purpose | Link |
+| --- | --- | --- |
+| `vaelx-auth-core` | Core domain models, `AuthStore` trait, audit hooks, and `AuthModules` | [auth-core](https://github.com/neotales/rs-vaelx-auth/blob/dev/auth-core/README.md) |
+| `vaelx-auth` | Authentication state machine, password hashing, MFA, passkeys, social sign-in, RBAC, and API keys | [auth](https://github.com/neotales/rs-vaelx-auth/blob/dev/auth/README.md) |
+| `vaelx-auth-verify` | Offline JWKS and JWT verification for `ES384` and `EdDSA` (`Ed25519`) tokens | [auth-verify](https://github.com/neotales/rs-vaelx-auth/blob/dev/auth-verify/README.md) |
+| `vaelx-auth-oidc` | Minimal OpenID Connect provider supporting `ES384` (default) and `EdDSA` with truncated thumbprint `kid`s | [auth-oidc](https://github.com/neotales/rs-vaelx-auth/blob/dev/auth-oidc/README.md) |
+| `vaelx-auth-store-sqlite` | SQLite storage and schema migration adapter (`AuthStore` + WebAuthn passkeys) | [auth-store-sqlite](https://github.com/neotales/rs-vaelx-auth/blob/dev/auth-store-sqlite/README.md) |
+| `vaelx-auth-store-postgres` | PostgreSQL storage and schema migration adapter over `neotales-dbapi` | [auth-store-postgres](https://github.com/neotales/rs-vaelx-auth/blob/dev/auth-store-postgres/README.md) |
+| `vaelx-auth-store-mysql` | MySQL storage and schema migration adapter over `neotales-dbapi` | [auth-store-mysql](https://github.com/neotales/rs-vaelx-auth/blob/dev/auth-store-mysql/README.md) |
+| `vaelx-auth-store-mssql` | SQL Server (`MSSQL`) storage and schema migration adapter over `neotales-dbapi` | [auth-store-mssql](https://github.com/neotales/rs-vaelx-auth/blob/dev/auth-store-mssql/README.md) |
+| `vaelx-axum-auth` | Axum router, CSRF/Origin guards, extractors, and Tower RBAC middleware | [axum-auth](https://github.com/neotales/rs-vaelx-auth/blob/dev/axum-auth/README.md) |
+| `vaelx-laravel-auth` | Laravel Rust (`0.2`) service provider, request guards, route helpers, and 4-dialect migrations | [laravel-auth](https://github.com/neotales/rs-vaelx-auth/blob/dev/laravel-auth/README.md) |
+
+## 🔐 Security invariants
+
+- `#![forbid(unsafe_code)]` across every crate in the workspace.
+- Zero `sqlx` dependency; database access goes exclusively through `neotales-dbapi` and `neotales-migration`.
+- Constant-time double-submit CSRF tokens (`32` random OS bytes), Origin/`Sec-Fetch-Site` validation, and explicit header precedence for API keys over session cookies.
+- Server-controlled WebAuthn relying-party (`rp_id` and `origin`) validation and fail-closed RBAC scoping across tenants.
+
+## 🧪 Examples and E2E harnesses
+
+The workspace includes non-shipping E2E servers and frontend integration apps:
+
+- [e2e-axum](https://github.com/neotales/rs-vaelx-auth/blob/dev/e2e-axum/Cargo.toml): Axum HTTP and HTMX test server for `vaelx-axum-auth`.
+- [e2e-laravel](https://github.com/neotales/rs-vaelx-auth/blob/dev/e2e-laravel/Cargo.toml): Laravel Rust HTTP and HTMX test server for `vaelx-laravel-auth`.
+- [React + shadcn UI](https://github.com/neotales/rs-vaelx-auth/blob/dev/examples/react-shadcn/README.md): SPA example backed by the Axum or Laravel E2E API.
+- [HTMX UI](https://github.com/neotales/rs-vaelx-auth/blob/dev/examples/htmx/README.md): Server-rendered HTML fragment example.
+
+## 📦 Requirements
+
+- Rust toolchain `1.100.0` (MSRV `1.100`, pinned in `rust-toolchain.toml`).
+- Default workspace branch is `dev`.
+
+## 📄 License
+
+Licensed under the [MIT License](https://github.com/neotales/rs-vaelx-auth/blob/dev/LICENSE.md).
 
 By [x0craft](https://github.com/x0craft).
-
-[![CI](https://github.com/neotales/rs-vaelx-auth/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-vaelx-auth/actions/workflows/ci.yml) [![Crates.io](https://img.shields.io/crates/v/vaelx-auth.svg)](https://crates.io/crates/vaelx-auth) [![docs.rs](https://docs.rs/vaelx-auth/badge.svg)](https://docs.rs/vaelx-auth)
-
-## Crates
-
-| Crate | Path | Purpose |
-| --- | --- | --- |
-| `vaelx-auth-core` | [`auth-core/`](auth-core/README.md) | I/O-independent types and `AuthStore` trait contracts |
-| `vaelx-auth-verify` | [`auth-verify/`](auth-verify/README.md) | Zero-DB EdDSA (`Ed25519`) JWT and JWKS verifier |
-| `vaelx-auth` | [`auth/`](auth/README.md) | Workflows for Argon2id, BLAKE3 sessions, MFA, passkeys, API keys, and RBAC |
-| `vaelx-auth-oidc` | [`auth-oidc/`](auth-oidc/README.md) | OIDC 1.0 and OAuth 2.0 Identity Provider engine |
-| `vaelx-auth-store-sqlite` | [`auth-store-sqlite/`](auth-store-sqlite/README.md) | SQLite `AuthStore` adapter over `neotales-dbapi` |
-| `vaelx-auth-store-postgres` | [`auth-store-postgres/`](auth-store-postgres/README.md) | PostgreSQL `AuthStore` adapter over `neotales-dbapi` |
-| `vaelx-auth-store-mysql` | [`auth-store-mysql/`](auth-store-mysql/README.md) | MySQL `AuthStore` adapter over `neotales-dbapi` |
-| `vaelx-auth-store-mssql` | [`auth-store-mssql/`](auth-store-mssql/README.md) | SQL Server `AuthStore` adapter over `neotales-dbapi` |
-| `vaelx-axum-auth` | [`axum-auth/`](axum-auth/README.md) | Framework-agnostic Axum extractors, Tower layers, and routers |
-| `vaelx-laravel-auth` | [`laravel-auth/`](laravel-auth/README.md) | Laravel Rust service provider, guards, models, and routers |
-
-## Non-shipping E2E test apps & UI examples 🔐
-
-The workspace includes two `publish = false` backend test harnesses ([`e2e-axum/`](e2e-axum/Cargo.toml) and [`e2e-laravel/`](e2e-laravel/Cargo.toml)) and five frontend auth workbench examples under `examples/`:
-
-- [`examples/react-shadcn/`](examples/react-shadcn/README.md) — React 19 + shadcn/ui + Tailwind CSS v4
-- [`examples/svelte-shadcn/`](examples/svelte-shadcn/README.md) — Svelte 5 + shadcn-svelte + Tailwind CSS v4
-- [`examples/vue/`](examples/vue/README.md) — Vue 3 + TypeScript + Tailwind CSS v4
-- [`examples/solid/`](examples/solid/README.md) — SolidJS + TypeScript + Tailwind CSS v4
-- [`examples/htmx/`](examples/htmx/README.md) — Declarative HTML fragments with HTMX
-- [`examples/e2e/`](examples/e2e/package.json) — Playwright headless browser suite testing all five UIs against the Rust E2E servers
-
-Run the Rust server and one of the SPAs locally:
-
-```sh
-cargo run -p vaelx-auth-e2e-axum -- --bind 127.0.0.1:4100
-cd examples/react-shadcn && pnpm install && pnpm dev
-```
-
-## Licence
-
-[MIT](LICENSE.md)
