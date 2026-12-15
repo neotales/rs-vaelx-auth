@@ -18,12 +18,7 @@ all-features = true
 version = 2
 yanked = "deny"
 unmaintained = "transitive"
-ignore = [
-  # astral-tokio-tar 0.6.4 is pulled only by dev-dependency testcontainers 0.28.0
-  # in vaelx-auth-store-postgres (never shipped in library builds). Delete when
-  # testcontainers drops astral-tokio-tar.
-  { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar 0.6.4 is a dev-dependency-only transitive dep of testcontainers 0.28.0 in vaelx-auth-store-postgres; delete when testcontainers replaces astral-tokio-tar" },
-]
+ignore = []
 # Note: Cargo.lock also contains unactivated optional `chrono 0.4.46` (RUSTSEC-2026-0543,
 # via serde_with 3.25.0). Because it is inactive in the target feature graph, cargo-deny
 # emits advisory-not-detected if listed here, whereas cargo-audit scans all Cargo.lock

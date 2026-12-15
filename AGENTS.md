@@ -29,7 +29,7 @@ cargo test --workspace --locked --all-targets --all-features
 cargo test --workspace --locked --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --all-features --no-deps
 cargo deny --offline --locked check
-cargo audit --deny yanked --ignore RUSTSEC-2026-0440 --ignore RUSTSEC-2026-0543
+cargo audit --deny yanked --ignore RUSTSEC-2026-0543
 ```
 
 The gate fixtures are offline and never upload. They must also work with

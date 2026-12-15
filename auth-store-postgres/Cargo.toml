@@ -37,7 +37,7 @@ oidc = ["social", "vaelx-auth-core/oidc"]
 vaelx-auth = { workspace = true, features = ["password", "session", "apikeys", "email-signin", "mfa", "social"] }
 base64.workspace = true
 bcrypt = "0.19.3"
-testcontainers = "=0.28.0"
+testcontainers = "0.29"
 tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }
 uuid = { version = "1", features = ["v7"] }
 

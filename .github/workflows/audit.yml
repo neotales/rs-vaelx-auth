@@ -85,4 +85,4 @@ jobs:
       # in `deny.toml`; keep this `--ignore` list synchronized with `deny.toml`
       # and `release.yml`.
       - name: Check the lockfile against the advisory database
-        run: cargo audit --deny yanked --ignore RUSTSEC-2026-0440 --ignore RUSTSEC-2026-0543
+        run: cargo audit --deny yanked --ignore RUSTSEC-2026-0543
